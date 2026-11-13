@@ -41,6 +41,9 @@ class RequestTrace:
     stage: str = "selector_request"
     attempts: dict = field(default_factory=lambda: dict(selector=0, generator=0, review=0))
     twitch_attempted: bool = False
+    considers_greeting: bool = False
+    observer_greeting: bool = False
+    has_non_greeting_opportunity: bool = False
 
     def counts(self):
         return tuple(self.attempts[name] for name in ("selector", "generator", "review"))

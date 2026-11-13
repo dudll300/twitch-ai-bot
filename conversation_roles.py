@@ -57,6 +57,8 @@ def identity_context(cfg, messages, profiles=(), memory_data=None):
                 names = re.findall(r"(?:тебя зовут|тво[её] имя\s*[-—:]?|бот по имени)\s+([\w-]{1,64})",
                                    cfg.get("AI_PROMPT", ""), re.I)
                 names += re.findall(r"(?:Ты\s*[-—]\s*)([А-ЯЁA-Z][\w-]{1,63})\s*[,.:]", cfg.get("AI_PROMPT", ""))
+                names += re.findall(r"^\s*Ты\s+([А-ЯЁA-Z][\w-]{1,63})\s*[—–-]\s*",
+                                    cfg.get("AI_PROMPT", ""), re.MULTILINE)
                 people[-1]["aliases"].extend(name for name in names if name not in people[-1]["aliases"])
     for row in messages:
         if row["author"] in (bot, owner):

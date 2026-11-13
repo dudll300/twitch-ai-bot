@@ -51,6 +51,37 @@ class SourceRoleTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.hint(text).kind, "bot")
 
+    def test_bot_name_after_you_before_dash_is_a_direct_recipient(self):
+        self.cfg['AI_PROMPT'] = 'Ты Чунда — виртуальная собеседница чата.'
+        self.assertEqual(self.hint('Чунда, как дела?').kind, 'bot')
+        self.assertEqual(self.hint('Вы видели Чунду в чате?').kind, 'unknown')
+
+    def test_declared_name_preserves_other_recipient_rules(self):
+        self.cfg["AI_PROMPT"] = "Ты Чунда — виртуальная собеседница чата."
+        for text, expected in (("@helper как дела?", ("bot", "helper", "")),
+                               ("@other как дела?", ("viewer", "other", "456")),
+                               ("Софа, как дела?", ("owner", "host", "42"))):
+            with self.subTest(text=text):
+                role = self.hint(text)
+                self.assertEqual((role.kind, role.login, role.user_id), expected)
+        role = self.hint("Почему?", reply_parent_login="host", reply_parent_user_id="999")
+        self.assertEqual((role.kind, role.user_id), ("viewer", "999"))
+        self.assertEqual(self.hint("Вы видели Чунду в чате?").kind, "unknown")
+
+    def test_declarations_are_explicit_single_names_at_start_of_line(self):
+        for prompt in ("Ты Чунда — собеседница", "Стиль.\nТы Чунда – собеседница",
+                       "Ты Чунда - собеседница", "Ты — Чунда, собеседница",
+                       "Тебя зовут Чунда."):
+            with self.subTest(prompt=prompt):
+                self.cfg["AI_PROMPT"] = prompt
+                self.assertEqual(self.hint("Чунда, привет!").kind, "bot")
+        for prompt, text in (("Ты виртуальная собеседница — помогай чату", "Виртуальная, привет!"),
+                             ("Стиль: Ты Чунда — собеседница", "Чунда, привет!"),
+                             ("Ты Чунда добрая — собеседница", "Чунда, привет!")):
+            with self.subTest(prompt=prompt):
+                self.cfg["AI_PROMPT"] = prompt
+                self.assertEqual(self.hint(text).kind, "unknown")
+
     def test_other_viewer_and_known_nickname_are_people(self):
         for text in ("@other как дела?", "Памперс, к тебе дело!"):
             role = self.hint(text)

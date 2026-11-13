@@ -30,6 +30,7 @@ from local_context import LocalBundle, LocalResultError
 from autonomous_context import capture_autonomous_context
 from participation import (DEFAULT_AUTONOMOUS_PROMPT, Decision, PARTICIPATION, ParticipationError, RequestCancelled, check_basis, parse_decision,
                            repeats, request_decision, still_relevant)
+from participation_gate import GREETING_INTERVAL_SECONDS
 
 
 def state_locked(method):
@@ -305,6 +306,7 @@ class Autonomous:
         self.paid_busy = lambda: False
         self.quota = []
         self.requests = []
+        self.greeting_checks = {}
         self.last_text = ""
         self.recent_replies = deque(maxlen=10)
         self.recent_candidates = deque(maxlen=20)
@@ -332,8 +334,16 @@ class Autonomous:
             if any(not isinstance(rows, list) or any(type(t) not in (int, float) or not math.isfinite(t) for t in rows)
                    for rows in (times, requests)):
                 raise ValueError("invalid quota")
+            greeting_checks = raw.get('greeting_checks', {})
+            if (not isinstance(greeting_checks, dict)
+                    or any(not isinstance(channel, str) or not re.fullmatch(r'[a-z0-9_]{1,25}', channel)
+                           or type(at) not in (int, float) or not math.isfinite(at)
+                           for channel, at in greeting_checks.items())):
+                raise ValueError('invalid greeting quota')
             self.quota = sorted(t for t in times if self.clock() - t < 3600)
             self.requests = sorted(t for t in requests if self.clock() - t < 3600)
+            self.greeting_checks = {channel: at for channel, at in greeting_checks.items()
+                                    if self.clock() - at < GREETING_INTERVAL_SECONDS}
             self.last_text = clean_text(redact_secret(str(raw.get("last_text", "")), self.cfg.get("AI_API_KEY", "")), 450)
         except (OSError, ValueError, KeyError, TypeError):
             self.quota_error = True
@@ -465,7 +475,13 @@ class Autonomous:
                                             and len(self.requests) < settings.request_hourly_limit)))
 
     def write_quota(self, quota, requests, text):
-        write_json(self.root / "autonomous-quota.json", {"times": quota, "requests": requests, "last_text": text})
+        write_json(self.root / "autonomous-quota.json", {"times": quota, "requests": requests, "last_text": text,
+                                                       "greeting_checks": self.greeting_checks})
+
+    def greeting_ready(self, channel=None):
+        with self._state_lock:
+            channel = (self.cfg.get('TWITCH_CHANNEL', '') if channel is None else channel).casefold()
+            return self.clock() - self.greeting_checks.get(channel, float('-inf')) >= GREETING_INTERVAL_SECONDS
 
     def consume(self, ids):
         for value in ids:
@@ -494,7 +510,8 @@ class Autonomous:
             self.recent_candidates.append((now, text))
             self.consume(basis)
 
-    def before_request(self, generation, cancel, window, local_snapshot=None):
+    def before_request(self, generation, cancel, window, local_snapshot=None, request_trace=None, channel=None,
+                       *, selected_plan=None, messages=(), new_ids=()):
         """Reserve each attempted HTTP call durably, from the AI worker."""
         with self._state_lock:
             if not self.safety_store.is_current(current_policy()):
@@ -516,13 +533,33 @@ class Autonomous:
                 raise RequestCancelled()
             if len(self.requests) >= self.settings.request_hourly_limit:
                 raise RequestCancelled(code='quota_exhausted')
+            considers_greeting = (request_trace is not None and request_trace.considers_greeting
+                                  and request_trace.stage == 'selector_request')
+            channel = (self.cfg.get('TWITCH_CHANNEL', '') if channel is None else channel).casefold()
+            if considers_greeting and not self.greeting_ready(channel):
+                if not request_trace.has_non_greeting_opportunity:
+                    raise RequestCancelled()
+                # Keep a real new question eligible if the greeting snapshot
+                # changed. A selected greeting will be rejected before generation.
+                request_trace.considers_greeting = False
+                considers_greeting = False
             remaining = window.remaining(self.clock(), self.monotonic_clock())
             if remaining <= 0:
                 raise RequestCancelled(code='ttl_expired')
+            if selected_plan is not None:
+                # Prompt preparation can outlive the selected opportunity. Keep
+                # this final freshness check and HTTP reservation under one lock.
+                self.before_generation(selected_plan, messages, new_ids, generation, cancel, window, request_trace)
             requests = self.requests + [self.clock()]
+            previous_greeting_checks = self.greeting_checks
+            if considers_greeting:
+                self.greeting_checks = {name: at for name, at in previous_greeting_checks.items()
+                                        if self.clock() - at < GREETING_INTERVAL_SECONDS}
+                self.greeting_checks[channel] = self.clock()
             try:
                 self.write_quota(self.quota, requests, self.last_text)
             except OSError:
+                self.greeting_checks = previous_greeting_checks
                 self.quota_error = True
                 raise RequestCancelled(code='quota_storage_error') from None
             self.requests = requests
@@ -547,6 +584,7 @@ class Autonomous:
                 code = 'ttl_expired'
             if code:
                 previous = requests[:-1]
+                self.greeting_checks = previous_greeting_checks
                 try:
                     self.write_quota(self.quota, previous, self.last_text)
                 except OSError:
@@ -556,7 +594,7 @@ class Autonomous:
                 raise RequestCancelled(code=code)
             return min(20, remaining)
 
-    def before_generation(self, plan, messages, new_ids, generation, cancel, window):
+    def before_generation(self, plan, messages, new_ids, generation, cancel, window, request_trace=None):
         with self._state_lock:
             window.tighten(max(row["time"] for row in messages if row["sequence"] in plan.basis)
                            + self.settings.reply_ttl_seconds)
@@ -565,7 +603,8 @@ class Autonomous:
                     or window.remaining(self.clock(), self.monotonic_clock()) <= 0
                     or set(plan.basis).intersection(self.consumed_ids)
                     or not still_relevant(decision, messages, self.buffer.fresh(self.clock(), self.settings),
-                                          new_ids, self.clock(), self.settings)):
+                                          new_ids, self.clock(), self.settings,
+                                          observer_greeting=bool(request_trace and request_trace.observer_greeting))):
                 raise RequestCancelled(code='ttl_expired' if window.remaining(self.clock(), self.monotonic_clock()) <= 0 else 'cancelled')
 
     async def finish_history(self, pending, status, *, decision=None, reason="", sent_text=""):
@@ -689,7 +728,8 @@ class Autonomous:
                                     and (creative_card_id is None or lease_reserved
                                          or self.local_manager.is_allowed(local_bundle, creative_card_id))
                                     and still_relevant(decision, pending.messages,
-                                        self.buffer.fresh(self.clock(), self.settings), pending.new_ids, self.clock(), self.settings))
+                                        self.buffer.fresh(self.clock(), self.settings), pending.new_ids, self.clock(), self.settings,
+                                        observer_greeting=pending.request_trace.observer_greeting))
                         def validate_reservation(*, lease_reserved=False):
                             if not valid(lease_reserved=lease_reserved):
                                 raise RequestCancelled(code=cancellation_reason('cancelled'))
@@ -829,16 +869,26 @@ class Autonomous:
         # Recognition and HTTP both run in the same background worker, never in IRC's event loop.
         generation, cancel = self.generation, Event()
         request_trace = RequestTrace()
+        selected_plan = None
+        request_channel = self.cfg.get('TWITCH_CHANNEL', '').casefold()
         deadline = min(now + self.settings.reply_ttl_seconds,
                        max(row["time"] for row in rows if row["sequence"] in new_ids) + self.settings.reply_ttl_seconds)
         window = RequestWindow(deadline, self.monotonic_clock() + max(0, deadline - now))
         local_snapshot = self.local_manager.snapshot() if self.local_manager is not None else None
+        def prepare_generation(plan):
+            nonlocal selected_plan
+            self.before_generation(plan, rows, new_ids, generation, cancel, window, request_trace)
+            selected_plan = plan
+
         kwargs = {"profiles": deepcopy(self.profiles), "memory_data": deepcopy(self.memory_data), "new_ids": new_ids,
                   "request_trace": request_trace,
                   "consumed_ids": tuple(self.consumed_ids),
                   "recent_replies": tuple(dict(row) for row in self.recent_replies if now - row["time"] < 3600),
-                  "before_request": lambda: self.before_request(generation, cancel, window, local_snapshot),
-                  "before_generation": lambda plan: self.before_generation(plan, rows, new_ids, generation, cancel, window)}
+                  "greeting_ready": self.greeting_ready(request_channel),
+                  "before_request": lambda: self.before_request(generation, cancel, window, local_snapshot,
+                                                                 request_trace, request_channel,
+                                                                 selected_plan=selected_plan, messages=rows, new_ids=new_ids),
+                  "before_generation": prepare_generation}
         if self.local_manager is not None:
             kwargs.update(local_manager=self.local_manager, local_snapshot=local_snapshot)
         history_ref = [None, None]

@@ -1,0 +1,621 @@
+test_windows_icon_contains_small_and_large_sizes (test_assets.IconTests) ... ok
+test_chat_is_serialized_as_untrusted_context (test_autonomous.AutoProtocolTests) ... ok
+test_corrupt_quota_fails_closed (test_autonomous.AutoProtocolTests) ... ok
+test_filter_self_commands_duplicates_rewards_and_spam (test_autonomous.AutoProtocolTests) ... ok
+test_old_settings_and_quota_formats_load_with_new_defaults (test_autonomous.AutoProtocolTests) ... ok
+test_settings_validation_and_round_trip (test_autonomous.AutoProtocolTests) ... ok
+test_strict_decision_parser (test_autonomous.AutoProtocolTests) ... ok
+test_user_defined_numbers_have_no_previous_artificial_bounds (test_autonomous.AutoProtocolTests) ... ok
+test_ai_error_and_invalid_reply_are_skipped_with_backoff (test_autonomous.AutoTests) ... ok
+test_cfg_and_chat_snapshot_do_not_change_after_submission (test_autonomous.AutoTests) ... ok
+test_changed_topic_drops_reply_before_its_time_limit (test_autonomous.AutoTests) ... ok
+test_completed_reply_can_publish_with_exhausted_http_budget_and_zero_stops_new_calls (test_autonomous.AutoTests) ... ok
+test_continuous_chat_has_bounded_wait_without_request_queue (test_autonomous.AutoTests) ... ok
+test_disconnect_clears_context_and_invalidates_old_result (test_autonomous.AutoTests) ... ok
+test_fast_chat_is_bounded_and_checks_are_not_per_message (test_autonomous.AutoTests) ... ok
+test_harmless_continuation_does_not_cancel_targeted_reply (test_autonomous.AutoTests) ... ok
+test_http_runs_off_event_loop_and_disconnect_drops_its_result (test_autonomous.AutoTests) ... ok
+test_live_disable_and_reenable_discard_pending_result (test_autonomous.AutoTests) ... ok
+test_new_conversation_after_quiet_gap_gets_its_own_wait (test_autonomous.AutoTests) ... ok
+test_off_does_not_parse_collect_or_call_ai (test_autonomous.AutoTests) ... ok
+test_old_preceding_context_does_not_expire_fresh_anchor (test_autonomous.AutoTests) ... ok
+test_pause_and_sliding_hourly_quota_survive_restart (test_autonomous.AutoTests) ... ok
+test_preview_and_silent_do_not_publish_or_recheck_same_context (test_autonomous.AutoTests) ... ok
+test_preview_is_not_treated_as_published_and_repeats_are_skipped (test_autonomous.AutoTests) ... ok
+test_preview_to_publish_cannot_send_prepared_preview (test_autonomous.AutoTests) ... ok
+test_profiles_are_resolved_in_background_and_paid_priority_stays_in_force (test_autonomous.AutoTests) ... ok
+test_quiet_and_stale_chat_never_call_ai (test_autonomous.AutoTests) ... ok
+test_recent_reward_reply_is_context_without_triggering_new_request (test_autonomous.AutoTests) ... ok
+test_removed_anchor_and_unknown_recipient_cannot_publish (test_autonomous.AutoTests) ... ok
+test_reply_expires_even_when_original_chat_is_still_fresh (test_autonomous.AutoTests) ... ok
+test_reward_during_generation_discards_reply_even_after_reward_finishes (test_autonomous.AutoTests) ... ok
+test_reward_interrupt_consumes_old_batch_instead_of_replaying_it (test_autonomous.AutoTests) ... ok
+test_reward_queue_blocks_new_ai_calls (test_autonomous.AutoTests) ... ok
+test_settings_are_rechecked_immediately_before_publication (test_autonomous.AutoTests) ... ok
+test_silent_requests_have_separate_persisted_hourly_budget (test_autonomous.AutoTests) ... ok
+test_stale_inflight_context_is_rejected_despite_new_chat (test_autonomous.AutoTests) ... ok
+test_unwritable_request_counter_stops_api_calls (test_autonomous.AutoTests) ... ok
+test_waits_for_conversation_pause_and_never_polls_idle_chat (test_autonomous.AutoTests) ... ok
+test_zero_hourly_limit_prevents_ai_checks (test_autonomous.AutoTests) ... ok
+test_background_send_does_not_wait_on_paid_lock (test_autonomous.PriorityTests) ... ok
+test_background_send_reserves_once_and_respects_send_gap (test_autonomous.PriorityTests) ... ok
+AUTO_EVENT {"time": "12:30:05", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+����� ��������� ��� viewer
+test_paid_worker_runs_while_background_future_is_unfinished (test_autonomous.PriorityTests) ... ok
+test_reply_links_ids_mentions_and_author_identity_survive_buffering (test_autonomous_pipeline.IRCMetadataTests) ... ok
+test_already_used_basis_cannot_be_reanswered_with_new_wording (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_cancel_before_first_http_does_not_spend_quota (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_close_between_stages_never_starts_generator (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_counter_write_failure_blocks_http_and_fails_closed (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_expired_deadline_and_wall_clock_rollback_both_stop_second_call (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_failure_of_generator_is_still_counted_and_no_private_error_is_logged (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_http_and_publication_reservations_preserve_both_counters_across_threads (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_one_remaining_call_allows_selection_but_no_generation (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_one_snapshot_includes_profile_and_memory_mutations (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_reply_uses_two_counted_calls_and_silent_uses_one (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_reward_between_stages_closes_opportunity_and_skips_second_call (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_selected_anchor_can_expire_during_selection_despite_newer_rows (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_selected_older_anchor_tightens_generator_and_publication_deadline (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_settings_change_without_refresh_blocks_generation (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_shared_deadline_reduces_second_timeout (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_silent_is_possible_with_one_remaining_call (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_slow_quota_write_does_not_launch_http_after_deadline (test_autonomous_pipeline.PipelineControllerTests) ... ok
+test_analysis_limit_is_error_not_private_data (test_autonomous_privacy_regression.ControllerPrivacyRegression) ... ok
+test_concurrent_pre_http_gates_cannot_exceed_quota (test_autonomous_privacy_regression.ControllerPrivacyRegression) ... ok
+test_full_pipeline_counts_three_calls_once_and_preserves_history (test_autonomous_privacy_regression.ControllerPrivacyRegression) ... ok
+test_generator_prompt_blocks_after_one_counted_selection (test_autonomous_privacy_regression.ControllerPrivacyRegression) ... ok
+test_internal_privacy_error_is_not_reported_as_detected_data (test_autonomous_privacy_regression.ControllerPrivacyRegression) ... ok
+test_network_failure_and_timeout_are_counted_without_publication (test_autonomous_privacy_regression.ControllerPrivacyRegression) ... ok
+test_preflight_block_consumes_zero_and_records_request_phase (test_autonomous_privacy_regression.ControllerPrivacyRegression) ... ok
+test_quota_in_reviewer_retains_reason_and_zero_review_http (test_autonomous_privacy_regression.ControllerPrivacyRegression) ... ok
+test_old_safety_table_migrates_without_losing_records (test_autonomous_privacy_regression.ReviewCancellationRegression) ... ok
+test_review_local_failure_and_controlled_cancellations_make_no_attempt (test_autonomous_privacy_regression.ReviewCancellationRegression) ... ok
+test_aliases_reply_metadata_history_and_valid_roles (test_autonomous_privacy_regression.TransportPrivacyRegression) ... ok
+test_late_private_fields_and_analysis_limits_fail_closed_distinctly (test_autonomous_privacy_regression.TransportPrivacyRegression) ... ok
+test_observer_and_impersonation_have_different_conditions (test_autonomous_privacy_regression.TransportPrivacyRegression) ... ok
+test_private_first_middle_last_is_excluded_before_http (test_autonomous_privacy_regression.TransportPrivacyRegression) ... ok
+test_prompt_notes_history_and_alias_data_block_without_reservation (test_autonomous_privacy_regression.TransportPrivacyRegression) ... ok
+test_response_data_and_supported_encodings_are_blocked_at_exact_phase (test_autonomous_privacy_regression.TransportPrivacyRegression) ... ok
+test_safe_twenty_and_larger_context_reach_http_with_numeric_metadata (test_autonomous_privacy_regression.TransportPrivacyRegression) ... ok
+test_selection_diagnostics_and_no_retries (test_autonomous_privacy_regression.TransportPrivacyRegression) ... ok
+test_user_json_field_names_never_make_numbers_trusted (test_autonomous_privacy_regression.TransportPrivacyRegression) ... ok
+test_autonomous_reply_never_returns_echoed_api_key (test_backend_resilience.BackendResilienceTests) ... ok
+test_autonomous_request_remains_on_primary_without_fallback (test_backend_resilience.BackendResilienceTests) ... ok
+test_catalog_interruption_has_understandable_safe_error (test_backend_resilience.BackendResilienceTests) ... ok
+test_comparison_continues_after_interrupted_response_without_fallback (test_backend_resilience.BackendResilienceTests) ... ok
+test_control_characters_cannot_escape_into_chat_or_questions (test_backend_resilience.BackendResilienceTests) ... ok
+test_damaged_twitch_response_is_retryable (test_backend_resilience.BackendResilienceTests) ... ok
+���������� EventSub ��������: Twitch API ������ HTTP 503; ������ ����� 5 ������.
+test_eventsub_retries_after_transient_subscription_failure (test_backend_resilience.BackendResilienceTests) ... ok
+test_eventsub_transient_api_errors_retry_but_auth_errors_stop (test_backend_resilience.BackendResilienceTests) ... ok
+����� ��������� ��� viewer1
+����� ��������� ��� viewer2
+����� ��������� ��� viewer1
+����� ��������� ��� viewer3
+������ ������ ��� viewer4 (������� 4): ; ��������� ������� ������ �������.
+test_histories_keep_recent_viewers_and_only_successful_pairs (test_backend_resilience.BackendResilienceTests) ... ok
+test_http_error_with_broken_body_still_reports_status (test_backend_resilience.BackendResilienceTests) ... ok
+test_interrupted_ai_response_uses_backup_without_logging_partial_body (test_backend_resilience.BackendResilienceTests) ... ok
+������ primary ����������: Unavailable
+������ primary ����������: Unavailable
+������ primary ����������: Unavailable
+������ primary ����������: Unavailable
+test_primary_repeated_as_backup_never_enters_cooldown (test_backend_resilience.BackendResilienceTests) ... ok
+test_ai_receives_ten_complete_pairs_before_current_question (test_bot.BotTests) ... ok
+test_ai_request_and_one_line_reply (test_bot.BotTests) ... ok
+test_channel_owner_has_no_hidden_persona (test_bot.BotTests) ... ok
+test_expired_twitch_token_is_refreshed_and_saved (test_bot.BotTests) ... ok
+������ deepseek-v4.1-flash ����������: HTTP 503
+������ deepseek-v4-pro ����������: HTTP 503
+test_fallbacks_are_tried_in_order_until_one_answers (test_bot.BotTests) ... ok
+test_first_run_setup_and_reuse (test_bot.BotTests) ... ok
+test_http_400_reports_reason_and_tries_next_model (test_bot.BotTests) ... ok
+test_http_503_is_retryable_but_401_is_not (test_bot.BotTests) ... ok
+test_local_memory_is_created_once_from_template (test_bot.BotTests) ... ok
+test_memory_is_valid_and_only_current_viewer_is_sent (test_bot.BotTests) ... ok
+test_memory_notes_are_in_ai_request (test_bot.BotTests) ... ok
+test_reward_deduplication_and_required_input (test_bot.BotTests) ... ok
+
+�������������� ��������� ����. ������ ����������� ������ � ����� .env �� ���� ����������.
+�������� ������: deepseek-v4.1-flash; Base URL �� ��������� � https://ai.starimg.ru/v1.
+��� Twitch ����� ��������� ������� ���� � Client ID ���������� ���� Public.
+
+��������� ������ ����� ��������� � C:\Users\Andrei Scherbakov\Documents\ChatGPT\AI-Twitch-Bot\twitch-ai-bot\.test-tmp\tmpcy_isr0h\prompt.txt. ��� ������� ������ �������� ������� � ������� ������� -.
+
+��������� ���������. �������� ����...
+
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� one
+����� ��������� ��� two
+test_reward_events_only_and_history_per_viewer (test_bot.BotTests) ... ok
+test_reward_input_is_preserved_until_full_privacy_check (test_bot.BotTests) ... ok
+test_subscription_includes_manually_created_rewards (test_bot.BotTests) ... ok
+������ deepseek-v4.1-flash ����������: HTTP 503
+������ deepseek-v4.1-flash ����������: HTTP 503
+�������� ������ deepseek-v4.1-flash ��������� �� 5 �����: HTTP 503
+������ deepseek-v4.1-flash ����������: HTTP 503
+test_temporary_failure_uses_backup_and_cooldown_then_probes_primary (test_bot.BotTests) ... ok
+test_wrong_new_twitch_account_is_rejected (test_bot.BotTests) ... ok
+test_control_characters_explain_the_field_without_echoing_its_value (test_configuration.ConfigurationTests) ... ok
+test_login_error_explains_alphabet_and_length (test_configuration.ConfigurationTests) ... ok
+test_missing_required_fields_explain_what_to_enter (test_configuration.ConfigurationTests) ... ok
+test_url_validation_remains_strict_and_names_the_visible_field (test_configuration.ConfigurationTests) ... ok
+test_correction_as_basis_preserves_original_and_skips_unrelated_topic (test_conversation_roles.SourceRoleTests) ... ok
+test_explicit_address_can_differ_from_reply_thread_author (test_conversation_roles.SourceRoleTests) ... ok
+test_explicit_bot_account_and_configured_name (test_conversation_roles.SourceRoleTests) ... ok
+test_fullstack_is_not_permission_from_bot (test_conversation_roles.SourceRoleTests) ... ok
+test_game_term_is_passed_verbatim_with_game_context (test_conversation_roles.SourceRoleTests) ... ok
+test_generator_can_reject_wrong_intent_and_nickname_ownership (test_conversation_roles.SourceRoleTests) ... ok
+test_group_question_and_pronoun_without_recipient (test_conversation_roles.SourceRoleTests) ... ok
+test_mixed_recipients_preserved_in_single_chain (test_conversation_roles.SourceRoleTests) ... ok
+test_model_cannot_authenticate_bot_with_bare_pronoun_or_confidence (test_conversation_roles.SourceRoleTests) ... ok
+test_name_mentioned_as_subject_does_not_locally_become_recipient (test_conversation_roles.SourceRoleTests) ... ok
+test_only_selected_subject_reaches_generator_and_correction_is_kept (test_conversation_roles.SourceRoleTests) ... ok
+test_other_viewer_and_known_nickname_are_people (test_conversation_roles.SourceRoleTests) ... ok
+test_owner_alias_is_source_recipient_but_tag_stays_author (test_conversation_roles.SourceRoleTests) ... ok
+test_parent_message_id_resolves_author (test_conversation_roles.SourceRoleTests) ... ok
+test_reply_metadata_and_conflicting_id (test_conversation_roles.SourceRoleTests) ... ok
+test_reply_recipient_outside_fragment_preserves_id (test_conversation_roles.SourceRoleTests) ... ok
+test_safe_stage_codes_for_selection_generation_validation_and_timeout (test_conversation_roles.SourceRoleTests) ... ok
+test_scene_links_require_concrete_relation_and_one_connected_thought (test_conversation_roles.SourceRoleTests) ... ok
+test_structured_correction_and_role_analysis_are_saved (test_conversation_roles.SourceRoleTests) ... ok
+test_useful_game_reactions_and_observer_opinions_still_work (test_conversation_roles.SourceRoleTests) ... ok
+test_atomic_replace_failure_keeps_original_and_cleans_temporary_file (test_local_context.LocalDocumentTests) ... ok
+test_card_count_and_catalog_budget_are_rejected_without_dropping_cards (test_local_context.LocalDocumentTests) ... ok
+test_corrupt_load_does_not_overwrite_and_explicit_repair_creates_backup (test_local_context.LocalDocumentTests) ... ok
+test_duplicate_json_fields_are_corruption (test_local_context.LocalDocumentTests) ... ok
+test_invalid_schema_types_lengths_duplicate_ids_and_aliases (test_local_context.LocalDocumentTests) ... ok
+test_json_spacing_key_order_do_not_change_revision (test_local_context.LocalDocumentTests) ... ok
+test_missing_document_is_empty_disabled_and_does_not_create_files (test_local_context.LocalDocumentTests) ... ok
+test_snapshots_and_cards_are_immutable_and_ids_survive_rename (test_local_context.LocalDocumentTests) ... ok
+test_cancel_error_preview_and_plain_answer_do_not_consume_quota (test_local_context.LocalManagerTests) ... ok
+test_corrupt_dictionary_does_not_stop_bot_or_emit_contents (test_local_context.LocalManagerTests) ... ok
+test_corrupt_usage_disables_creative_but_keeps_direct_understanding (test_local_context.LocalManagerTests) ... ok
+test_direct_logs_only_card_ids_and_error_logs_are_not_repeated (test_local_context.LocalManagerTests) ... ok
+test_empty_off_directonly_and_zero_settings_preserve_ordinary_path (test_local_context.LocalManagerTests) ... ok
+test_hour_limit_slides_and_restart_and_toggle_preserve_limits (test_local_context.LocalManagerTests) ... ok
+test_increasing_cooldown_keeps_old_latest_card_use_after_other_publications (test_local_context.LocalManagerTests) ... ok
+test_manual_edit_and_disable_invalidate_inflight_bundle (test_local_context.LocalManagerTests) ... ok
+test_persistence_failure_fails_closed_and_releases_reservation (test_local_context.LocalManagerTests) ... ok
+test_reservation_prevents_parallel_reward_and_autonomous_choice (test_local_context.LocalManagerTests) ... ok
+test_success_counts_once_and_global_and_per_card_pause_are_shared (test_local_context.LocalManagerTests) ... ok
+test_unexpected_loader_failure_is_disabled_without_overwriting_dictionary (test_local_context.LocalManagerTests) ... ok
+test_unexpected_preparation_failure_uses_the_shared_ordinary_request_boundary (test_local_context.LocalManagerTests) ... ok
+test_unknown_or_not_passed_card_is_never_allowed (test_local_context.LocalManagerTests) ... ok
+test_ambiguous_in_memory_alias_is_not_assigned_to_an_arbitrary_card (test_local_context.LocalMatchingTests) ... ok
+test_direct_only_and_private_reply_metadata (test_local_context.LocalMatchingTests) ... ok
+test_disabled_system_and_card_do_not_add_context (test_local_context.LocalMatchingTests) ... ok
+test_longest_overlapping_phrase_wins_and_repeated_card_is_deduplicated (test_local_context.LocalMatchingTests) ... ok
+test_no_substring_fuzzy_or_alias_fragment_matches (test_local_context.LocalMatchingTests) ... ok
+test_normalization_unicode_case_yo_and_spaces (test_local_context.LocalMatchingTests) ... ok
+test_runtime_budget_disables_entire_bundle_without_partial_definitions (test_local_context.LocalMatchingTests) ... ok
+test_adjacent_chain_direct_mem_does_not_enter_selected_generation (test_local_context_ai.LocalContextAITests) ... ok
+test_autonomous_generator_keeps_strict_controls_length_and_plan (test_local_context_ai.LocalContextAITests) ... ok
+test_both_stages_use_one_immutable_dictionary_snapshot (test_local_context_ai.LocalContextAITests) ... ok
+test_creative_selection_is_optional_and_exact_model_is_used (test_local_context_ai.LocalContextAITests) ... ok
+test_damaged_dictionary_keeps_plain_autonomous_protocol (test_local_context_ai.LocalContextAITests) ... ok
+test_direct_explanation_survives_shared_creative_cooldown (test_local_context_ai.LocalContextAITests) ... ok
+test_direct_understanding_uses_plain_text_and_carries_private_snapshot (test_local_context_ai.LocalContextAITests) ... ok
+test_empty_disabled_damaged_and_no_applicable_dictionary_keep_old_path (test_local_context_ai.LocalContextAITests) ... ok
+test_generator_can_choose_creative_card_only_after_scene_selection (test_local_context_ai.LocalContextAITests) ... ok
+test_generator_can_choose_no_card_or_silence_without_third_call (test_local_context_ai.LocalContextAITests) ... ok
+test_nested_escaped_and_fenced_service_envelopes_never_become_published_text (test_local_context_ai.LocalContextAITests) ... ok
+test_preparation_failure_keeps_both_autonomous_stages_and_plain_output_protocol (test_local_context_ai.LocalContextAITests) ... ok
+test_recovery_plain_text_cannot_expose_service_json_even_after_limit (test_local_context_ai.LocalContextAITests) ... ok
+test_recovery_rejects_metadata_before_truncation_even_when_system_was_disabled (test_local_context_ai.LocalContextAITests) ... ok
+test_rules_prioritise_content_personal_boundaries_and_scene_tone (test_local_context_ai.LocalContextAITests) ... ok
+test_scoped_personal_avoid_is_present_when_optional_creative_choice_is_available (test_local_context_ai.LocalContextAITests) ... ok
+test_secret_is_rejected_without_echo_even_when_escaped_in_json (test_local_context_ai.LocalContextAITests) ... ok
+test_selector_reports_direct_context_budget_error_without_changing_plain_protocol (test_local_context_ai.LocalContextAITests) ... ok
+test_silent_selector_has_only_direct_explanations_and_no_creative_pick (test_local_context_ai.LocalContextAITests) ... ok
+test_situational_catalog_is_separate_from_neighbor_direct_understanding (test_local_context_ai.LocalContextAITests) ... ok
+test_structured_result_rejects_wrong_schema_types_and_duplicate_fields (test_local_context_ai.LocalContextAITests) ... ok
+test_truncated_structured_completion_requests_ordinary_recovery (test_local_context_ai.LocalContextAITests) ... ok
+test_unknown_inactive_or_understanding_only_id_is_rejected (test_local_context_ai.LocalContextAITests) ... ok
+test_valid_metadata_is_separate_and_text_limit_is_applied_after_json (test_local_context_ai.LocalContextAITests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_autonomous_reservation_failure_does_not_consume_local_usage (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_card_change_cancels_autonomous_result_and_second_http_stage (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_competing_sends_cannot_both_publish_a_creative_reference (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_corrupt_dictionary_does_not_disable_ordinary_autonomous_requests (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+������ primary ����������: unavailable
+������ primary ����������: unavailable
+test_dictionary_preparation_failure_preserves_reward_and_model_fallback (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+��������� ��������: ������������ ���������; �������� ����� ��� ���������� �������.
+test_direct_only_invalid_output_also_gets_one_ordinary_recovery (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_failed_send_and_cancel_release_creative_reservation_without_counting (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+��������� ��������: ������������ ���������; �������� ����� ��� ���������� �������.
+������ primary ����������: unavailable
+test_invalid_creative_output_recovers_once_and_preserves_network_fallback (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_preview_keeps_local_counters_untouched_but_regular_preview_limits_still_apply (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_reward_and_autonomous_share_only_successful_creative_usage (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:08", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+��������� ��������: ������� ��������; ������� ������� ����� �� �������.
+����� ��������� ��� viewer
+test_reward_live_disable_restores_plain_answer_once_without_metadata_in_history (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:09", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+��������� ��������: ������������ ���������; �������� ����� ��� ���������� �������.
+test_second_invalid_result_stops_recovery_and_never_publishes_service_json (test_local_context_integration.ContextIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:09", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+����� ��������� ��� viewer
+test_successful_reward_stores_only_text_and_usage_only_id_and_timestamp (test_local_context_integration.ContextIntegrationTests) ... ok
+test_cancelled_generated_reply_drops_unreviewed_text_and_context (test_message_history.AutonomousHistoryTests) ... ok
+test_failed_autonomous_send_keeps_candidate_and_context (test_message_history.AutonomousHistoryTests) ... ok
+test_generator_silence_also_drops_selected_context (test_message_history.AutonomousHistoryTests) ... ok
+test_logging_error_does_not_change_preview_or_ai_request_count (test_message_history.AutonomousHistoryTests) ... ok
+test_preview_retains_only_selected_conversation_and_exact_request_instructions (test_message_history.AutonomousHistoryTests) ... ok
+test_reward_interrupt_during_history_write_prevents_ai_submission (test_message_history.AutonomousHistoryTests) ... ok
+test_selector_silence_never_persists_chat_context (test_message_history.AutonomousHistoryTests) ... ok
+test_silent_result_remains_silent_when_reward_interrupts_before_consumption (test_message_history.AutonomousHistoryTests) ... ok
+test_successful_publication_is_recorded_after_sender_returns (test_message_history.AutonomousHistoryTests) ... ok
+test_ai_error_retains_question_and_successful_service_notice (test_message_history.RewardHistoryTests) ... ok
+test_cancelled_worker_does_not_retain_unreviewed_late_generation (test_message_history.RewardHistoryTests) ... ok
+test_failed_send_keeps_generated_answer_without_claiming_delivery (test_message_history.RewardHistoryTests) ... ok
+test_logging_failure_does_not_change_delivery_or_ai_memory (test_message_history.RewardHistoryTests) ... ok
+test_regeneration_retains_both_candidates_and_only_one_sent_answer (test_message_history.RewardHistoryTests) ... ok
+������ primary ����������: failed
+����� ��������� ��� viewer
+test_reward_keeps_question_exact_fallback_model_and_actual_sent_text (test_message_history.RewardHistoryTests) ... ok
+test_corrupt_database_is_not_overwritten_and_write_failure_is_nonfatal (test_message_history.StorageTests) ... ok
+test_cursor_pages_remain_stable_when_new_messages_arrive_and_search_handles_russian (test_message_history.StorageTests) ... ok
+test_late_generated_result_does_not_undo_cancellation (test_message_history.StorageTests) ... ok
+test_read_only_empty_history_does_not_create_files (test_message_history.StorageTests) ... ok
+test_reopen_preserves_full_unicode_and_delivery_after_session_log_reset (test_message_history.StorageTests) ... ok
+test_secrets_are_redacted_before_storage_in_every_field_and_nested_context (test_message_history.StorageTests) ... ok
+test_silent_has_no_context_even_if_caller_supplies_one (test_message_history.StorageTests) ... ok
+test_two_writers_and_reopened_reader_do_not_lose_records (test_message_history.StorageTests) ... ok
+test_unserializable_context_cannot_escape_into_generation (test_message_history.StorageTests) ... ok
+test_clearmsg_exact_identity_tombstones_replay_and_unknown_id (test_moderation.ModerationBufferTests) ... ok
+test_full_clear_new_context_and_timestamp_replays (test_moderation.ModerationBufferTests) ... ok
+test_older_moderation_event_does_not_weaken_timestamp_cutoff (test_moderation.ModerationBufferTests) ... ok
+test_other_channel_command_in_text_missing_and_malformed_tags (test_moderation.ModerationBufferTests) ... ok
+test_tombstones_bounded_expiring_and_reset (test_moderation.ModerationBufferTests) ... ok
+test_user_id_priority_rename_and_login_fallback (test_moderation.ModerationBufferTests) ... ok
+test_deleted_neighbor_in_snapshot_invalidates_selector_even_when_not_basis (test_moderation.ModerationPipelineTests) ... ok
+test_deletion_after_write_does_not_restore_deleted_context (test_moderation.ModerationPipelineTests) ... ok
+test_deletion_before_selection_never_calls_model (test_moderation.ModerationPipelineTests) ... ok
+test_deletion_during_preview_history_write_prevents_display_and_quota (test_moderation.ModerationPipelineTests) ... ok
+test_deletion_during_review_preserves_http_attempt_without_publication_or_memory (test_moderation.ModerationPipelineTests) ... ok
+test_expiry_during_evaluation_keeps_attempt_but_never_publishes (test_moderation.ModerationPipelineTests) ... ok
+AUTO_EVENT {"time": "12:30:11", "status": "settings", "action": "", "text": "", "reason": "���������� ��������.", "target": "", "basis": []}
+test_final_writer_gate_and_moderation_no_memory (test_moderation.ModerationPipelineTests) ... ok
+test_mid_selector_and_generator_cancel_late_result_and_next_stage (test_moderation.ModerationPipelineTests) ... ok
+test_moderation_clears_reply_provenance_after_buffer_expiry (test_moderation.ModerationPipelineTests) ... ok
+test_paid_priority_during_evaluation_never_publishes (test_moderation.ModerationPipelineTests) ... ok
+test_review_is_third_counted_http_attempt_and_budget_is_mandatory (test_moderation.ModerationPipelineTests) ... ok
+test_unknown_deletion_and_new_messages_do_not_cancel_unaffected_request (test_moderation.ModerationPipelineTests) ... ok
+AUTO_EVENT {"time": "12:30:11", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_final_text_change_missing_review_and_unsafe_source_never_write (test_moderation.PublicationIntegrationTests) ... ok
+AUTO_EVENT {"time": "12:30:11", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+�������� ������������: unsafe_link
+test_reward_local_block_cannot_fallback_regenerate_spend_card_or_store_candidate (test_moderation.PublicationIntegrationTests) ... ok
+test_controlled_reason_survives_current_false (test_october10_regressions.CompletedFutureTests) ... ok
+test_quota_write_error_survives_ineligible_completed_future (test_october10_regressions.CompletedFutureTests) ... ok
+test_current_question_candidate_bounds_scrubbing_and_duplicate_history (test_october10_regressions.ContextBoundsAndLegacyTests) ... ok
+test_old_reward_default_zeros_are_unknown_without_rewriting_file (test_october10_regressions.ContextBoundsAndLegacyTests) ... ok
+test_reviewer_envelope_keeps_codec_relation_to_current_question (test_october10_regressions.ContextBoundsAndLegacyTests) ... ok
+test_codec_scope_survives_unicode_labels_nested_fields_and_typed_metadata (test_october10_regressions.NestedPrivacyTests) ... ok
+test_invisible_normalization_cannot_suppress_independent_json_parsing (test_october10_regressions.NestedPrivacyTests) ... ok
+test_separate_encoding_label_and_contact_remain_linked (test_october10_regressions.NestedPrivacyTests) ... ok
+test_valid_selector_plan_cannot_send_encoded_contact_to_generator (test_october10_regressions.NestedPrivacyTests) ... ok
+����� ��������� ��� viewer
+test_generator_uses_original_snapshot_despite_history_change_during_generation (test_october10_regressions.RewardLocalPublicationTests) ... ok
+����� ��������� ��� renamed
+����� ��������� ��� viewer
+����� ��������� ��� 123
+test_id_priority_rename_and_numeric_login_isolation (test_october10_regressions.RewardLocalPublicationTests) ... ok
+�������� ������������: unsafe_link
+�������� ������������: unsafe_link
+�������� ������������: invalid_text
+�������� ������������: invalid_text
+�������� ������������: invalid_text
+test_local_link_and_protocol_rejections_record_once_without_retry (test_october10_regressions.RewardLocalPublicationTests) ... ok
+����� ��������� ��� viewer
+test_one_generation_keeps_dialogue_context_and_publishes_after_local_checks (test_october10_regressions.RewardLocalPublicationTests) ... ok
+test_private_generation_blocks_locally_and_records_once (test_october10_regressions.RewardLocalPublicationTests) ... ok
+����� ��������� ��� viewer
+test_separate_unavailable_review_model_does_not_add_reward_request (test_october10_regressions.RewardLocalPublicationTests) ... ok
+����� ��������� ��� viewer
+����� ��������� ��� viewer
+����� ��������� ��� viewer
+����� ��������� ��� viewer
+����� ��������� ��� viewer
+test_synthetic_game_irony_negation_and_fiction_use_one_generation (test_october10_regressions.RewardLocalPublicationTests) ... ok
+����� ��������� ��� viewer
+����� ��������� ��� viewer
+����� ��������� ��� viewer
+����� ��������� ��� viewer
+����� ��������� ��� viewer
+test_unavailable_or_rejecting_reviewer_is_never_called_for_rewards (test_october10_regressions.RewardLocalPublicationTests) ... ok
+test_cancelled_deadline_or_reward_stops_before_second_paid_call (test_participation.ParticipationTests) ... ok
+test_channel_notes_are_sent_without_any_viewer_profiles (test_participation.ParticipationTests) ... ok
+test_channel_notes_profiles_ids_and_published_replies_are_scoped_to_generation (test_participation.ParticipationTests) ... ok
+test_continuation_survives_but_changed_topic_and_evicted_basis_do_not (test_participation.ParticipationTests) ... ok
+test_custom_participation_prompt_is_separate_and_format_limit_has_priority (test_participation.ParticipationTests) ... ok
+test_disabled_id_profile_blocks_overlapping_login_instruction (test_participation.ParticipationTests) ... ok
+test_each_actual_call_has_its_own_budget_gate_and_remaining_timeout (test_participation.ParticipationTests) ... ok
+test_fast_chat_has_an_additional_volume_guard (test_participation.ParticipationTests) ... ok
+test_generator_can_decline_after_scoped_personal_constraints_without_third_call (test_participation.ParticipationTests) ... ok
+test_generator_cannot_change_plan_or_leak_secret (test_participation.ParticipationTests) ... ok
+test_invalid_plan_and_used_basis_do_not_start_generation (test_participation.ParticipationTests) ... ok
+test_known_reply_threads_cannot_be_mixed_even_if_model_claims_same_topic (test_participation.ParticipationTests) ... ok
+test_legacy_context_is_only_opt_in_for_generator_without_profiles (test_participation.ParticipationTests) ... ok
+test_long_reply_chain_uses_iterative_resolution_in_either_input_order (test_participation.ParticipationTests) ... ok
+test_memory_without_personal_profiles_still_uses_server_id_before_login (test_participation.ParticipationTests) ... ok
+test_model_cannot_invent_a_recipient_or_message_id (test_participation.ParticipationTests) ... ok
+test_parallel_conversations_are_isolated_from_generator_and_profiles (test_participation.ParticipationTests) ... ok
+test_plan_schema_is_strict_and_silence_costs_only_selector (test_participation.ParticipationTests) ... ok
+test_real_new_basis_and_present_recipient_are_required (test_participation.ParticipationTests) ... ok
+test_repetition_ignores_case_punctuation_and_close_wording (test_participation.ParticipationTests) ... ok
+test_reply_and_each_silent_reason_have_strict_schema (test_participation.ParticipationTests) ... ok
+test_reply_cycle_is_deterministic_and_rejected_without_private_details (test_participation.ParticipationTests) ... ok
+test_selected_mentions_use_russian_alias_and_typo_profiles (test_participation.ParticipationTests) ... ok
+test_selector_gets_channel_boundaries_and_notes_without_promoting_chat_to_instructions (test_participation.ParticipationTests) ... ok
+test_unrelated_present_author_is_not_a_valid_recipient (test_participation.ParticipationTests) ... ok
+test_autonomous_drops_private_chat_before_selection_without_paid_request (test_privacy.PrivacyTests) ... ok
+test_default_request_rules_are_not_misidentified_as_contacts (test_privacy.PrivacyTests) ... ok
+test_generator_rejects_private_wishes_before_api (test_privacy.PrivacyTests) ... ok
+test_guard_is_mandatory_once_with_custom_empty_and_personal_prompts (test_privacy.PrivacyTests) ... ok
+test_local_checks_reject_sensitive_examples_and_obfuscation (test_privacy.PrivacyTests) ... ok
+test_names_ids_game_talk_and_privacy_education_remain_allowed (test_privacy.PrivacyTests) ... ok
+test_private_profile_or_notes_never_reach_provider (test_privacy.PrivacyTests) ... ok
+test_private_truncated_output_is_not_a_retryable_model_failure (test_privacy.PrivacyTests) ... ok
+test_private_values_are_not_retained_in_history (test_privacy.PrivacyTests) ... ok
+test_sensitive_input_after_truncation_limit_still_rejected_without_network (test_privacy.PrivacyTests) ... ok
+test_structured_escaped_contact_is_rejected_after_decoding (test_privacy.PrivacyTests) ... ok
+test_transport_guard_covers_direct_and_structured_requests_and_blocks_output (test_privacy.PrivacyTests) ... ok
+test_banned_viewer_gets_fixed_refusal_without_ai_or_conversation_memory (test_privacy.RefusalWorkerTests) ... ok
+test_rejected_ai_output_produces_privacy_refusal_without_fallback (test_privacy.RefusalWorkerTests) ... ok
+test_sensitive_question_refused_without_ai_and_without_retaining_data (test_privacy.RefusalWorkerTests) ... ok
+test_ban_only_profile_round_trip_and_disabled_personalization (test_privacy.RewardPermissionTests) ... ok
+test_exact_id_wins_rename_and_login_reuse_never_bans_someone_else (test_privacy.RewardPermissionTests) ... ok
+test_testing_uses_unsaved_ban_and_does_not_ban_mentions (test_privacy.RewardPermissionTests) ... ok
+test_autonomous_buffer_uses_same_intent_rules (test_privacy_intent.IntentTests) ... ok
+test_both_safe_questions_build_the_shared_request_and_testing_snapshot (test_privacy_intent.IntentTests) ... ok
+test_confirmed_safe_questions_are_not_disclosure_requests (test_privacy_intent.IntentTests) ... ok
+test_disclosure_literal_data_and_mixed_requests_remain_blocked (test_privacy_intent.IntentTests) ... ok
+test_education_devices_punctuation_and_control_examples (test_privacy_intent.IntentTests) ... ok
+test_forbidden_questions_never_reach_provider (test_privacy_intent.IntentTests) ... ok
+test_greeting_as_exact_candidate_does_not_become_a_domain (test_privacy_intent.IntentTests) ... ok
+test_greeting_is_an_allowed_input_independent_of_model_output (test_privacy_intent.IntentTests) ... ok
+test_real_domains_and_masked_links_still_blocked_without_network (test_privacy_intent.IntentTests) ... ok
+test_safe_questions_keep_real_semantic_review_in_testing (test_privacy_intent.IntentTests) ... ok
+AUTO_EVENT {"time": "12:30:14", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+�������� ������������: unsafe_link
+�������� ������������: invalid_text
+test_safe_question_never_allows_locally_unsafe_candidate_or_fallback (test_privacy_intent.RewardIntentTests) ... ok
+AUTO_EVENT {"time": "12:30:14", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+����� ��������� ��� viewer
+����� ��������� ��� viewer
+test_safe_questions_publish_exact_text_with_only_generation (test_privacy_intent.RewardIntentTests) ... ok
+AUTO_EVENT {"time": "12:30:14", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_bot_loads_saved_profiles_on_start (test_profiles.ProfileTests) ... ok
+test_corrupt_file_is_reported_instead_of_silently_cleared (test_profiles.ProfileTests) ... ok
+test_disabled_login_is_ignored (test_profiles.ProfileTests) ... ok
+test_duplicate_logins_and_ids_are_rejected_even_when_disabled (test_profiles.ProfileTests) ... ok
+test_id_survives_rename_and_never_falls_back_to_old_login (test_profiles.ProfileTests) ... ok
+test_id_wins_over_login_and_disabled_id_stays_disabled (test_profiles.ProfileTests) ... ok
+test_invalid_profile_values_are_rejected (test_profiles.ProfileTests) ... ok
+test_invalid_save_preserves_original_file (test_profiles.ProfileTests) ... ok
+test_login_match_is_case_insensitive_and_does_not_match_others (test_profiles.ProfileTests) ... ok
+test_missing_file_means_no_personalization (test_profiles.ProfileTests) ... ok
+test_normalize_and_round_trip (test_profiles.ProfileTests) ... ok
+������ primary ����������: failed
+test_personalization_is_preserved_for_fallback_models (test_profiles.ProfileTests) ... ok
+test_request_adds_only_current_viewer_instruction_after_base_prompt (test_profiles.ProfileTests) ... ok
+test_api_key_in_user_input_is_rejected_before_sending (test_prompt_builder.PromptBuilderTests) ... ok
+test_creation_and_improvement_are_explicit_and_preserve_existing_topics (test_prompt_builder.PromptBuilderTests) ... ok
+test_generated_style_gets_local_protection_and_is_not_cut_to_chat_limit (test_prompt_builder.PromptBuilderTests) ... ok
+test_generation_snapshot_includes_current_draft_and_is_immutable (test_prompt_builder.PromptBuilderTests) ... ok
+test_malformed_or_empty_results_are_rejected_without_partial_prompt (test_prompt_builder.PromptBuilderTests) ... ok
+test_no_wishes_or_current_prompt_and_oversized_inputs_do_not_call_api (test_prompt_builder.PromptBuilderTests) ... ok
+test_normal_reply_transport_uses_400_characters_with_same_token_limit (test_prompt_builder.PromptBuilderTests) ... ok
+test_presets_work_offline_and_always_include_task_and_defense (test_prompt_builder.PromptBuilderTests) ... ok
+test_preview_check_detects_removed_rules_and_invalid_control_characters (test_prompt_builder.PromptBuilderTests) ... ok
+test_secret_in_generated_result_is_discarded (test_prompt_builder.PromptBuilderTests) ... ok
+test_temperament_is_independent_of_humor_profanity_and_preserves_defense (test_prompt_builder.PromptBuilderTests) ... ok
+test_truncation_and_timeouts_are_reported_no_retry_or_fallback (test_prompt_builder.PromptBuilderTests) ... ok
+test_legacy_login_fallback_and_conflicting_basis_ids (test_recent_context.DurableRecentTests) ... ok
+test_legacy_record_id_comes_only_from_recipient_basis (test_recent_context.DurableRecentTests) ... ok
+test_missing_and_corrupt_database_are_best_effort (test_recent_context.DurableRecentTests) ... ok
+test_restart_recovers_only_sent_text_and_no_service_prompts (test_recent_context.DurableRecentTests) ... ok
+test_status_mode_time_and_channel_filters_survive_restart (test_recent_context.DurableRecentTests) ... ok
+test_uses_sent_event_time_not_created_or_last_update (test_recent_context.DurableRecentTests) ... ok
+test_context_is_conversation_data_and_privacy_and_secrets_are_protected (test_recent_context.RecentContextTests) ... ok
+test_database_failure_and_missing_store_keep_request_working (test_recent_context.RecentContextTests) ... ok
+������ primary ����������: Unavailable
+test_fallback_models_receive_identical_recent_context (test_recent_context.RecentContextTests) ... ok
+test_id_survives_login_change_and_known_id_mismatch_never_falls_back (test_recent_context.RecentContextTests) ... ok
+test_missing_saved_id_requires_exact_normalized_login (test_recent_context.RecentContextTests) ... ok
+test_old_reward_history_and_autonomous_data_are_chronological_without_duplicates (test_recent_context.RecentContextTests) ... ok
+test_only_one_latest_successful_tagged_reply_within_window (test_recent_context.RecentContextTests) ... ok
+����� ��������� ��� renamed
+����� ��������� ��� viewer
+test_changed_login_uses_id_and_different_id_cannot_steal_context (test_recent_context.RewardRequestIntegrationTests) ... ok
+�������: �� ������� ��������� ������. ��������� ����� � ������� � ��������� �����.
+����� ��������� ��� viewer
+test_database_error_does_not_fail_live_reward (test_recent_context.RewardRequestIntegrationTests) ... ok
+AUTO_EVENT {"time": "07:45:00", "status": "settings", "action": "", "text": "", "reason": "������������ �������.", "target": "", "basis": []}
+����� ��������� ��� viewer
+test_live_snapshot_is_used_only_after_successful_publication (test_recent_context.RewardRequestIntegrationTests) ... ok
+test_offline_testing_never_reads_real_stream_history (test_recent_context.RewardRequestIntegrationTests) ... ok
+����� ��������� ��� viewer
+test_reward_sees_its_recipient_reply_and_existing_history (test_recent_context.RewardRequestIntegrationTests) ... ok
+test_account_and_client_changes_invalidate_correct_tokens (test_regressions.RegressionTests) ... ok
+test_answer_that_cleans_to_empty_is_rejected (test_regressions.RegressionTests) ... ok
+AUTO_EVENT {"time": "12:30:15", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_authorization_completes_before_irc_connection (test_regressions.RegressionTests) ... ok
+test_cached_wrong_account_triggers_new_authorization (test_regressions.RegressionTests) ... ok
+test_chat_text_cannot_be_mistaken_for_server_command (test_regressions.RegressionTests) ... ok
+������ custom/model ����������: unavailable
+������ custom/model ����������: unavailable
+������ custom/model ����������: unavailable
+������ custom/model ����������: unavailable
+test_custom_model_has_no_implicit_fallback_or_dead_cooldown (test_regressions.RegressionTests) ... ok
+test_custom_reward_and_deduplication (test_regressions.RegressionTests) ... ok
+test_empty_prompt_survives_save_reload_and_runtime (test_regressions.RegressionTests) ... ok
+test_invalid_values_do_not_change_saved_settings (test_regressions.RegressionTests) ... ok
+test_malformed_token_cache_is_ignored (test_regressions.RegressionTests) ... ok
+test_saved_settings_override_inherited_environment (test_regressions.RegressionTests) ... ok
+test_setting_quotes_and_backslashes_round_trip (test_regressions.RegressionTests) ... ok
+test_bot_and_comparison_use_same_migrated_draft_and_400_limit (test_reply_rules.ReplyRulesTests) ... ok
+test_custom_limits_modified_policy_and_unrecognized_blocks_are_preserved (test_reply_rules.ReplyRulesTests) ... ok
+test_exact_old_block_upgrades_without_changing_style_topics_or_line_endings (test_reply_rules.ReplyRulesTests) ... ok
+test_long_unicode_reply_survives_25_character_login_without_second_truncation (test_reply_rules.ReplyRulesTests) ... ok
+test_prompt_improvement_does_not_send_conflicting_old_service_limit (test_reply_rules.ReplyRulesTests) ... ok
+test_reading_settings_never_writes_and_explicit_save_migrates_known_policy (test_reply_rules.ReplyRulesTests) ... ok
+test_short_reply_is_not_padded_and_secret_output_is_rejected_whole (test_reply_rules.ReplyRulesTests) ... ok
+test_behavior_save_is_independent_of_invalid_connection_data (test_runtime_events.RuntimeTests) ... ok
+test_connection_readiness_is_independent_and_reconnect_clears_it (test_runtime_events.RuntimeTests) ... ok
+test_credentials_and_prompt_revisions_cannot_leak_in_events (test_runtime_events.RuntimeTests) ... ok
+test_display_sink_failure_does_not_break_runtime (test_runtime_events.RuntimeTests) ... ok
+test_history_filter_excludes_other_sessions (test_runtime_events.RuntimeTests) ... ok
+test_live_connection_save_does_not_invalidate_running_tokens (test_runtime_events.RuntimeTests) ... ok
+test_malformed_and_old_session_events_do_not_replace_current_state (test_runtime_events.RuntimeTests) ... ok
+test_queue_counters_are_exact_and_duplicate_events_are_ignored (test_runtime_events.RuntimeTests) ... ok
+test_telemetry_does_not_interleave_the_quota_gate_and_http (test_runtime_events.RuntimeTests) ... ok
+test_ui_preferences_are_allowlisted_and_corruption_is_recoverable (test_runtime_events.RuntimeTests) ... ok
+test_analysis_limits_fail_closed_and_history_hides_over_limit_values (test_safety.ContactTests) ... ok
+test_contact_fragments_are_scoped_bounded_ephemeral_and_clearable (test_safety.ContactTests) ... ok
+test_full_input_and_output_before_truncation_and_history_redaction (test_safety.ContactTests) ... ok
+test_limited_labelled_encoding_and_nested_json (test_safety.ContactTests) ... ok
+test_obfuscated_contacts_and_disclosure (test_safety.ContactTests) ... ok
+test_safe_game_identity_and_privacy_education (test_safety.ContactTests) ... ok
+test_cancelled_testing_does_not_start_review_or_expose_candidate (test_safety.ReviewTests) ... ok
+test_error_timeout_budget_and_cancel_never_allow_or_recurse (test_safety.ReviewTests) ... ok
+test_existing_testing_shows_review_failure_without_unsafe_answer (test_safety.ReviewTests) ... ok
+test_independent_evaluator_and_exact_text_approval (test_safety.ReviewTests) ... ok
+test_known_provider_secret_is_rejected_whole_before_truncation (test_safety.ReviewTests) ... ok
+test_links_formats_and_source_beyond_truncation (test_safety.ReviewTests) ... ok
+test_semantic_categories_and_injection_are_data_not_instructions (test_safety.ReviewTests) ... ok
+test_strict_review_schema (test_safety.ReviewTests) ... ok
+test_structured_safety_failure_cannot_become_local_recovery (test_safety.ReviewTests) ... ok
+test_allowed_domain_all_stages_three_attempts_and_separate_reviewer (test_safety_settings.AutonomousPolicyTests) ... ok
+test_autonomous_semantic_rejection_still_uses_reviewer_and_does_not_publish (test_safety_settings.AutonomousPolicyTests) ... ok
+test_policy_change_before_result_consumption_no_review_no_quota (test_safety_settings.AutonomousPolicyTests) ... ok
+test_policy_change_during_review_keeps_attempt_count_no_publication (test_safety_settings.AutonomousPolicyTests) ... ok
+test_preview_uses_same_allowlist_review_and_no_card_publication (test_safety_settings.AutonomousPolicyTests) ... ok
+test_unavailable_reviewer_and_exhausted_budget_never_publish (test_safety_settings.AutonomousPolicyTests) ... ok
+test_allow_exact_https_bare_unicode_masked_and_markdown (test_safety_settings.PolicyTests) ... ok
+test_atomic_failure_preserves_old_file_and_no_temporary_files (test_safety_settings.PolicyTests) ... ok
+test_bounded_history_safe_metadata_compatible_old_database (test_safety_settings.PolicyTests) ... ok
+test_comparison_separate_reviewer_does_not_change_generators (test_safety_settings.PolicyTests) ... ok
+test_corrupt_file_denies_without_mutation_and_can_repair (test_safety_settings.PolicyTests) ... ok
+test_cross_process_apply_cannot_interleave_publication (test_safety_settings.PolicyTests) ... ok
+test_defaults_missing_file_and_round_trip (test_safety_settings.PolicyTests) ... ok
+test_diagnosis_ai_exact_candidate_one_call_without_generation (test_safety_settings.PolicyTests) ... ok
+test_diagnosis_local_block_question_and_cancel_never_call_ai (test_safety_settings.PolicyTests) ... ok
+test_diagnosis_local_no_api_and_exact_answer_format (test_safety_settings.PolicyTests) ... ok
+test_diagnostic_does_not_send_known_connection_key (test_safety_settings.PolicyTests) ... ok
+test_domain_validation_and_dedup (test_safety_settings.PolicyTests) ... ok
+test_full_candidate_and_mandatory_rules_survive_allowlist (test_safety_settings.PolicyTests) ... ok
+test_invalid_json_timeout_semantic_rejection_are_distinct (test_safety_settings.PolicyTests) ... ok
+test_policy_change_during_review_discards_exact_candidate (test_safety_settings.PolicyTests) ... ok
+test_remaining_ttl_bounds_timeout_and_callback_runs_once (test_safety_settings.PolicyTests) ... ok
+test_same_model_separate_timeout_and_no_fallback (test_safety_settings.PolicyTests) ... ok
+test_strict_fields_types_ranges (test_safety_settings.PolicyTests) ... ok
+test_subdomains_lookalikes_userinfo_and_schemes_remain_blocked (test_safety_settings.PolicyTests) ... ok
+test_unicode_other_scripts_and_exact_allowlist (test_safety_settings.PolicyTests) ... ok
+test_version_changes_even_for_identical_apply_and_old_approval_cancelled (test_safety_settings.PolicyTests) ... ok
+AUTO_EVENT {"time": "12:30:17", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_corrupt_settings_cannot_publish_even_fixed_notice (test_safety_settings.RuntimePolicyTests) ... ok
+AUTO_EVENT {"time": "12:30:17", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+������ answer ����������: AI API ����������: URLError
+����� ��������� ��� viewer
+�������� ������������: unsafe_link
+test_live_apply_allowlist_reward_and_real_fallback_without_reviewer (test_safety_settings.RuntimePolicyTests) ... ok
+AUTO_EVENT {"time": "12:30:17", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_policy_change_after_review_before_write_never_reserves (test_safety_settings.RuntimePolicyTests) ... ok
+AUTO_EVENT {"time": "12:30:17", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+�������� ������������: policy_changed
+test_policy_change_during_reward_generation_refuses_and_no_memory (test_safety_settings.RuntimePolicyTests) ... ok
+AUTO_EVENT {"time": "12:30:18", "status": "settings", "action": "", "text": "", "reason": "����� ��������.", "target": "", "basis": []}
+test_policy_change_during_reward_rate_wait_denies_before_card_reservation (test_safety_settings.RuntimePolicyTests) ... ok
+test_console_first_run_offers_same_backups_and_can_clear_them (test_settings.SettingsTests) ... ok
+test_custom_model_is_preserved (test_settings.SettingsTests) ... ok
+test_existing_missing_empty_and_custom_fallback_lists_are_preserved (test_settings.SettingsTests) ... ok
+test_first_run_fallbacks_can_be_saved_and_cleared (test_settings.SettingsTests) ... ok
+test_legacy_manual_model_is_not_rewritten_when_loading_settings (test_settings.SettingsTests) ... ok
+
+�������������� ��������� ����. ������ ����������� ������ � ����� .env �� ���� ����������.
+�������� ������: deepseek-v4.1-flash; Base URL �� ��������� � https://ai.starimg.ru/v1.
+��� Twitch ����� ��������� ������� ���� � Client ID ���������� ���� Public.
+
+��������� ������ ����� ��������� � C:\Users\Andrei Scherbakov\Documents\ChatGPT\AI-Twitch-Bot\twitch-ai-bot\.test-tmp\tmpe5wlzz45\prompt.txt. ��� ������� ������ �������� ������� � ������� ������� -.
+
+��������� ���������. �������� ����...
+
+
+�������������� ��������� ����. ������ ����������� ������ � ����� .env �� ���� ����������.
+�������� ������: deepseek-v4.1-flash; Base URL �� ��������� � https://ai.starimg.ru/v1.
+��� Twitch ����� ��������� ������� ���� � Client ID ���������� ���� Public.
+
+��������� ������ ����� ��������� � C:\Users\Andrei Scherbakov\Documents\ChatGPT\AI-Twitch-Bot\twitch-ai-bot\.test-tmp\tmp1j5egyes\prompt.txt. ��� ������� ������ �������� ������� � ������� ������� -.
+
+��������� ���������. �������� ����...
+
+������ deepseek-v4-pro ����������: HTTP 503
+������ deepseek-v4.1-flash ����������: HTTP 503
+������ deepseek-v4-flash ����������: HTTP 503
+test_selected_backup_is_not_tried_twice (test_settings.SettingsTests) ... ok
+test_selected_model_prompt_and_existing_key_reach_bot (test_settings.SettingsTests) ... ok
+test_catalog_all_ids_search_source_not_configured_models_and_access_flags (test_testing.TestingTests) ... ok
+test_catalog_http_and_timeout_errors_redact_key_and_bad_schema_is_visible (test_testing.TestingTests) ... ok
+test_disabled_profile_omits_instruction_but_keeps_memory (test_testing.TestingTests) ... ok
+test_echoed_key_redacted_before_response_truncation_and_context_preview (test_testing.TestingTests) ... ok
+test_empty_draft_instruction_does_not_require_saving_a_profile (test_testing.TestingTests) ... ok
+test_login_profile_and_probe_login_use_same_memory_matching (test_testing.TestingTests) ... ok
+test_multiple_models_exact_ids_same_snapshot_one_error_does_not_hide_other (test_testing.TestingTests) ... ok
+test_no_real_history_and_bot_limits (test_testing.TestingTests) ... ok
+test_only_ai_credentials_required_and_entered_key_overrides_saved (test_testing.TestingTests) ... ok
+test_owner_role_without_channel_or_login_and_explicit_viewer (test_testing.TestingTests) ... ok
+test_profile_and_memory_match_id_before_login_even_after_rename (test_testing.TestingTests) ... ok
+test_testing_never_creates_memory_and_reads_existing_cards (test_testing.TestingTests) ... ok
+test_timeout_and_malformed_ai_responses_are_per_model_errors (test_testing.TestingTests) ... ok
+test_unsaved_prompt_and_profile_are_immutable_and_share_bot_logic (test_testing.TestingTests) ... ok
+test_autonomous_author_id_does_not_fall_back_to_recycled_login (test_viewer_recognition.RecognitionTests) ... ok
+test_autonomous_authors_and_mentions_match_profiles_by_id_and_alias (test_viewer_recognition.RecognitionTests) ... ok
+test_candidate_pruning_keeps_edits_at_every_position_including_prefix (test_viewer_recognition.RecognitionTests) ... ok
+test_chat_buffer_keeps_server_identity_for_autonomous_matching (test_viewer_recognition.RecognitionTests) ... ok
+test_disabled_instruction_never_enters_context_but_memory_is_independent (test_viewer_recognition.RecognitionTests) ... ok
+test_exact_match_wins_over_another_similar_nickname (test_viewer_recognition.RecognitionTests) ... ok
+test_id_only_profile_can_be_mentioned_through_alias (test_viewer_recognition.RecognitionTests) ... ok
+test_invalid_aliases_preserve_last_valid_file (test_viewer_recognition.RecognitionTests) ... ok
+test_latin_russian_alias_cases_and_minor_typos (test_viewer_recognition.RecognitionTests) ... ok
+test_long_instruction_does_not_hide_related_memory_preview_or_escaped_key (test_viewer_recognition.RecognitionTests) ... ok
+test_mentions_outside_question_limit_are_not_sent (test_viewer_recognition.RecognitionTests) ... ok
+test_multiple_mentions_have_scoped_prompts_and_memory_id_priority (test_viewer_recognition.RecognitionTests) ... ok
+test_observed_id_identity_wins_over_another_profiles_stale_login (test_viewer_recognition.RecognitionTests) ... ok
+test_old_profiles_load_and_new_aliases_round_trip_without_version_change (test_viewer_recognition.RecognitionTests) ... ok
+������ primary ����������: failed
+test_reward_fallbacks_get_same_related_context_and_preserve_sender_id (test_viewer_recognition.RecognitionTests) ... ok
+test_sender_is_not_duplicated_or_replaced_by_textual_mentions (test_viewer_recognition.RecognitionTests) ... ok
+test_shared_alias_and_equal_typos_are_ambiguous_including_disabled_profiles (test_viewer_recognition.RecognitionTests) ... ok
+test_short_names_are_exact_only_and_numeric_suffixes_stay_distinct (test_viewer_recognition.RecognitionTests) ... ok
+test_substrings_and_strong_distortions_are_not_guessed (test_viewer_recognition.RecognitionTests) ... ok
+test_testing_reports_ambiguity_disabled_and_redacts_context_secret (test_viewer_recognition.RecognitionTests) ... ok
+test_testing_uses_all_unsaved_profiles_and_fixes_same_snapshot_for_models (test_viewer_recognition.RecognitionTests) ... ok
+
+----------------------------------------------------------------------
+Ran 475 tests in 13.905s
+
+OK

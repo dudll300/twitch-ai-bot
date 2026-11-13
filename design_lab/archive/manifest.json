@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "archived_on": "2026-10-18",
+  "timezone": "Asia/Yekaterinburg",
+  "concept": {
+    "id": "glass",
+    "name": "Glass",
+    "localized_name": "Стекло",
+    "preserved_name": "Glass/Стекло"
+  },
+  "preservation": "Byte-for-byte copies of both original multi-concept HTML files. The Glass concept and all surrounding content are unchanged.",
+  "files": [
+    {
+      "archive_file": "stream-studio-five.html",
+      "source_path": "C:\\Users\\Andrei Scherbakov\\.codex\\visualizations\\2026\\10\\11\\01a129f0-3ab4-7270-a355-999210e4a2eb\\stream-studio-five.html",
+      "sha256": "225ffbc266ccab515c4b6e06b7ea8f8e3700aa059ca2f110c0efa610e4ab5cde",
+      "bytes": 353411,
+      "glass_location": "Третий вариант карусели; section[data-variant=\"Стекло\"], div.studio.glass; исходная строка 37."
+    },
+    {
+      "archive_file": "stream-studio-pages.html",
+      "source_path": "C:\\Users\\Andrei Scherbakov\\.codex\\visualizations\\2026\\10\\11\\01a129f0-3ab4-7270-a355-999210e4a2eb\\stream-studio-pages.html",
+      "sha256": "a0066c8adbb7c352feeeccadefb7cc493616653172612eec60821052615ec1a9",
+      "bytes": 403778,
+      "glass_location": "Второй вариант карусели; section[data-variant=\"Стекло\"], div.studio.glass.suite; исходная строка 11."
+    }
+  ]
+}
