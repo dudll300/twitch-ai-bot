@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from autonomous import AutoSettings
 from conversation_roles import SourceRole, identity_context, source_hint
-from conversation_scene import SceneLink, build_scene
+from conversation_scene import SceneLink, build_scene, closed_opportunity
 from participation import Plan, ParticipationError, parse_plan, request_decision
 
 
@@ -129,8 +129,9 @@ class ConversationSceneTests(unittest.TestCase):
         rows = self.bp_rows() + [row(298, "ага", time=100)]
         plan = Plan("reply", (296, 298), (298, 296), "viewer", "joke", "Снова обсудить вопрос")
         decision, calls = self.run_scene(rows, plan=plan, new_ids={298})
-        self.assertEqual(decision.reason, "already_answered")
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(decision.action, "silent")
+        self.assertEqual(len(calls), 0)
+        self.assertTrue(closed_opportunity(plan, build_scene(rows), rows))
 
     def test_280_new_reaction_can_add_value_but_cannot_blame_earlier_question(self):
         rows = self.bp_rows()
