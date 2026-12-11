@@ -12,6 +12,7 @@ from functools import wraps
 import json
 import hashlib
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -22,7 +23,7 @@ import urllib.request
 import uuid
 
 from ai_client import RequestTrace, clean_text, redact_secret
-from privacy import FragmentGuard, PrivacyAnalysisLimit, PrivacyCheckError, PrivacyViolation, unsafe_question
+from privacy import FragmentGuard, PrivacyAnalysisLimit, PrivacyCheckError, PrivacyViolation, contains_private_data, unsafe_question
 from irc import moderation_event, parse_irc
 from safety_settings import PolicyStore, policy_scope, run_with_policy, current_policy
 from safety import SafetyBlocked, SafetyReview, review_candidate, validate_publication, publication_guard
@@ -61,6 +62,8 @@ class AutoSettings:
     max_wait_seconds: int = 12
     reply_ttl_seconds: int = 30
     request_hourly_limit: int = 40
+    allow_unaddressed: bool = True
+    selector_model: str = ""
 
 
 MINIMUM_VALUES = {
@@ -81,6 +84,17 @@ def validate_settings(raw: dict) -> AutoSettings:
     values.update({key: value for key, value in raw.items() if key in values})
     if type(values["enabled"]) is not bool or values["mode"] not in ("preview", "publish"):
         raise ValueError("Некорректный режим самостоятельных реплик.")
+    if type(values["allow_unaddressed"]) is not bool:
+        raise ValueError("Настройка общих реплик без @ника должна быть переключателем.")
+    selector_model = values["selector_model"]
+    if (not isinstance(selector_model, str) or len(selector_model.strip()) > 200
+            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in selector_model)
+            or any(char.isspace() for char in selector_model.strip())):
+        raise ValueError("Модель выбора ситуации: нужен корректный ID модели до 200 символов без пробелов.")
+    selector_model = selector_model.strip()
+    if selector_model and contains_private_data(selector_model):
+        raise ValueError("В ID модели выбора ситуации не должно быть защищённых данных.")
+    values["selector_model"] = selector_model
     if not isinstance(values["participation"], str) or values["participation"] not in PARTICIPATION:
         raise ValueError("Некорректный характер участия в разговоре.")
     prompt = values["autonomous_prompt"]
@@ -114,9 +128,18 @@ def load_settings(path: Path) -> tuple[AutoSettings, str]:
 
 def write_json(path: Path, data: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def save_settings(path: Path, settings: AutoSettings):
@@ -254,6 +277,7 @@ class Pending:
     review_ref: object = None
     answer_model: str = ''
     request_trace: object = field(default_factory=RequestTrace)
+    mode: str = ''
 
 
 @dataclass
@@ -296,6 +320,7 @@ class Autonomous:
         self.connected = False
         self.last_checked = 0
         self.next_check = 0
+        self.consecutive_silents = 0
         self.batch_started = None
         self.last_message_at = 0
         self.pending = None
@@ -365,12 +390,20 @@ class Autonomous:
             self.recent_replies.clear()
             self.recent_candidates.clear()
         self.next_check = self.clock()
+        self.consecutive_silents = 0
         self.event("settings", reason=("Настройки повреждены: режим выключен." if revision == "invalid" else
                    "Режим выключен." if not settings.enabled else
                    "Предпросмотр включён." if settings.mode == "preview" else "Публикация включена."))
 
     def schedule(self):
-        self.next_check = self.clock() + self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
+        base = self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
+        if base > 0 and self.consecutive_silents > 0:
+            factor = min(3.0, 1.0 + 0.5 * self.consecutive_silents)
+            cap = max(base, 60 if self.settings.check_max_seconds <= 60 else self.settings.check_max_seconds * 3)
+            delay = min(base * factor, cap)
+        else:
+            delay = base
+        self.next_check = self.clock() + delay
 
     def interrupt(self):
         with self._state_lock:
@@ -390,6 +423,7 @@ class Autonomous:
         self.connected = True
         self.interrupt()
         self.buffer.reset_session()
+        self.consecutive_silents = 0
         self.next_check = self.clock()
 
     @state_locked
@@ -442,6 +476,13 @@ class Autonomous:
                     if self.batch_started is None or now - self.last_message_at > self.settings.max_wait_seconds:
                         self.batch_started = now
                     self.last_message_at = now
+                    latest = self.buffer.messages[-1] if self.buffer.messages else None
+                    bot_login = self.cfg.get("TWITCH_BOT_NAME", "").casefold()
+                    if (self.consecutive_silents > 0 and latest is not None and bot_login
+                            and (bot_login in latest.get("mentions", ())
+                                 or latest.get("reply_parent_login") == bot_login)):
+                        self.consecutive_silents = 0
+                        self.next_check = min(self.next_check, now + self.settings.check_min_seconds)
 
     @state_locked
     def remember_reply(self, text, *, target="", source="autonomous", question="", basis=(), user_id="", source_rows=()):
@@ -612,6 +653,7 @@ class Autonomous:
             return
         ref = pending.history_ref
         record_id = ref[0] if ref else None
+        mode = pending.mode or self.settings.mode
         if record_id is None:
             # Injectable request implementations may omit the observer. Keep
             # only their explicit anchors, never attach the entire chat batch.
@@ -622,8 +664,8 @@ class Autonomous:
                             if row["sequence"] in decision.basis], "basis": list(decision.basis)}
             record_id = await asyncio.to_thread(self.history_store.add, "autonomous",
                 "silent" if decision is not None and decision.action == "silent" else "generated" if decision else status,
-                channel=self.cfg.get("TWITCH_CHANNEL", ""), model=self.cfg.get("AI_MODEL", ""),
-                mode=self.settings.mode, viewer=decision.target if decision else "",
+                channel=self.cfg.get("TWITCH_CHANNEL", ""), model=pending.answer_model or self.cfg.get("AI_MODEL", ""),
+                mode=mode, viewer=decision.target if decision else "",
                 action=decision.action if decision else "", answer=decision.reply if context is not None else "",
                 reason=decision.reason if decision else reason, context=context)
             if ref is not None:
@@ -658,7 +700,7 @@ class Autonomous:
                 review = replace(review, http_attempts=pending.request_trace.counts(),
                                  twitch_attempted=pending.request_trace.twitch_attempted)
                 await asyncio.to_thread(self.history_store.safety_event,
-                    "preview" if self.settings.mode == "preview" else "autonomous", review, record_id=record_id)
+                    "preview" if mode == "preview" else "autonomous", review, record_id=record_id)
 
     async def tick(self):
         if self.history_store is not None:
@@ -768,9 +810,11 @@ class Autonomous:
                         if self.last_text:
                             previous.append(self.last_text)
                         if decision.action == "silent":
+                            self.consecutive_silents += 1
+                            self.schedule()
                             await self.finish_history(pending, "silent", decision=decision)
                             self.event("silent", action=decision.action, reason=decision.reason)
-                        elif not valid():
+                        elif not valid() or (decision.action == "reply" and not decision.target and not self.settings.allow_unaddressed):
                             reason = cancellation_reason('Повод устарел или обсуждение сменилось.')
                             await self.finish_history(pending, "skipped", decision=decision, reason=reason)
                             self.event("skipped", reason=reason)
@@ -786,6 +830,7 @@ class Autonomous:
                             else:
                                 with publication_guard(text, approval, limit=min(self.settings.max_chars, 450), target=decision.target):
                                     self.reserve(text, decision.basis, before_commit=validate_reservation)
+                                self.consecutive_silents = 0
                                 self.event("preview", text, decision.reason,
                                            reason=("Творческая карточка в предпросмотре: " + redact_secret(
                                                creative_card_id, self.cfg.get("AI_API_KEY", ""))) if creative_card_id else "",
@@ -805,6 +850,7 @@ class Autonomous:
                                 self.output_fragments.check(decision.text, target_id, "public-replies", remember=True)
                                 self.remember_reply(text, target=decision.target, basis=decision.basis,
                                                     user_id=target_id, source_rows=pending.messages)
+                                self.consecutive_silents = 0
                             final_reason = ('moderation_cancelled' if pending.generation == self.moderation_generation else
                                             '' if sent else cancellation_reason('Реплика уступила приоритет или была отменена.'))
                             await self.finish_history(pending, "sent" if sent else "skipped", decision=decision,
@@ -920,7 +966,7 @@ class Autonomous:
         from functools import partial
         request = partial(run_with_policy, self.safety_store, policy, self.request)
         future = self.executor.submit(request, dict(self.cfg), rows, self.settings, **kwargs)
-        self.pending = Pending(future, generation, rows, new_ids, now, cancel, window, local_snapshot, history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace)
+        self.pending = Pending(future, generation, rows, new_ids, now, cancel, window, local_snapshot, history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode)
         self.event("pending", reason="Выбираю один разговор; при уместном поводе подготовлю реплику.")
 
     @state_locked

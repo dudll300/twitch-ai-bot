@@ -189,7 +189,8 @@ class RewardListener:
             try:
                 await self._listen(await self._token())
                 print("EventSub отключился; повтор через 5 секунд.", flush=True)
-            except (OSError, TimeoutError, ConnectionClosed, InvalidHandshake) as exc:
+            # Before Python 3.11 asyncio.TimeoutError is not a subclass of TimeoutError.
+            except (OSError, TimeoutError, asyncio.TimeoutError, ConnectionClosed, InvalidHandshake) as exc:
                 reason = str(exc) if isinstance(exc, TemporaryTwitchError) else type(exc).__name__
                 print(f"Соединение EventSub прервано: {reason}; повтор через 5 секунд.", flush=True)
             await asyncio.sleep(5)

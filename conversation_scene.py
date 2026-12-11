@@ -40,7 +40,22 @@ class SceneLink:
 
 LINK_KINDS = {"answer", "partial", "clarification", "correction", "continuation", "cancels", "reported_speech"}
 QUESTION = re.compile(r"\?|\b(?:когда|почему|зачем|как|есть ли|можно ли|кто|сколько)\b", re.I)
-PERSONAL = re.compile(r"\b(?:у тебя|ты|тебе|тебя|твои?\w*|вы сегодня|с вами|работаешь|играешь|устал[аи]?|пойд[её]шь|будешь|обещай)\b", re.I)
+PERSONAL = re.compile(
+    r"\b(?:у тебя|для тебя|к тебе|от тебя|ты|тебе|тебя|твои?\w*|вы сегодня|с вами|"
+    r"работаешь|играешь|сыграешь|поиграешь|стримишь|постримишь|устал[аи]?|пойд[её]шь|будешь|обещай|"
+    r"смотришь|смотрел[аи]?|видел[аи]?|слышал[аи]?|знаешь|думаешь|хочешь|любишь|"
+    r"пикнешь|возьм[её]шь|покажешь|расскажешь|скажешь|ответишь|поставишь|включишь|"
+    r"сделаешь|купишь|пройд[её]шь|зайд[её]шь|верн[её]шься|планируешь|собираешься)\b", re.I)
+HELPLESS_DISCLAIMER = re.compile(
+    r"\b(?:"
+    r"(?:ну\s+)?я\s+(?:(?:вообще|тут|сама?|даже|лично|честно|вроде)\s+){0,2}"
+    r"(?:не\s+знаю|не\s+в\s+курсе|без\s+понятия|понятия\s+не\s+имею|не\s+могу\s+(?:знать|сказать|подсказать))"
+    r"|не\s+знаю\s+(?:про\s+это|об\s+этом|что\s+(?:она|он|стример|тут|там))"
+    r"|откуда\s+мне\s+знать"
+    r"|я\s+(?:не\s+стример\w*|(?:только|просто)\s+бот)"
+    r"|спроси(?:те)?\s+у\s+(?:стример\w*|не[её]|него|хозя\w*|владел\w*)"
+    r"|я\s+за\s+(?:не[её]|него|стример\w*)\s+не\s+(?:решаю|отвечаю|знаю|отчитываюсь)"
+    r")\b", re.I)
 ACK = re.compile(r"\s*(?:ага|угу|да|ну да|понятно|ясно|спасибо|ок(?:ей)?|лол|хаха)[.! ,]*\s*", re.I)
 REPORTED = re.compile(r"\b([а-яёa-z][\w-]{1,40})\s+(?:ещ[её]\s+)?(?:говорил[аи]?|сказал[аи]?|писал[аи]?|считал[аи]?)\s*[, :]\s*(?:что\s+)?", re.I)
 PAST_ACTION = r"(?:купил[аи]?|забрал[аи]?|сделал[аи]?|вкачал[аи]?|победил[аи]?|приготовил[аи]?|сварил[аи]?|исп[её]к(?:ла|ли)?|отменил(?:[аи](?:сь)?|ся|ось)?)"
@@ -143,6 +158,21 @@ def _statement(row):
     return result
 
 
+def is_explicit_answer(question, answer):
+    """An explicit Twitch reply to a question with substantive non-uncertain text."""
+    if not QUESTION.search(question["text"]) or QUESTION.search(answer["text"]):
+        return False
+    if re.search(r"\b(?:не знаю|не уверен\w*|кажется|вроде|возможно|только часть)\b", answer["text"], re.I):
+        return False
+    explicit = bool(question.get("message_id") and answer.get("reply_parent_id") == question["message_id"])
+    if not explicit:
+        return False
+    if question.get("thread_id") and answer.get("thread_id") and question["thread_id"] != answer["thread_id"]:
+        return False
+    cleaned = re.sub(r"^\s*@[a-zA-Z0-9_]{1,25}\s+", "", answer["text"]).strip()
+    return bool(len(cleaned) >= 4 and not ACK.fullmatch(cleaned))
+
+
 def _answer_supported(question, answer):
     if not QUESTION.search(question["text"]) or QUESTION.search(answer["text"]):
         return False
@@ -169,7 +199,7 @@ def validate_links(links, messages):
             raise ValueError("scene_link_order")
         if not link.evidence or link.evidence.casefold() not in target["text"].casefold():
             raise ValueError("scene_link_evidence")
-        if link.kind == "answer" and not _answer_supported(source, target):
+        if link.kind == "answer" and not (_answer_supported(source, target) or is_explicit_answer(source, target)):
             raise ValueError("scene_answer_uncertain")
         if link.kind == "cancels" and not any(p.search(target["text"]) for s, p in MODAL if s in {"cancelled", "averted"}):
             raise ValueError("scene_cancellation_uncertain")
@@ -240,12 +270,25 @@ def reconcile_plan(plan, scene, selected):
     rows = {row["sequence"]: row for row in selected}
     addressed = [entry for entry in entries if entry["id"] in plan.basis]
     direct = addressed and all(entry["recipient"]["kind"] == "bot" for entry in addressed)
-    personal_unknown = any(entry["recipient"]["kind"] != "bot" and PERSONAL.search(rows[entry["id"]]["text"])
-                           for entry in addressed)
+    personal_unknown = any(
+        entry["recipient"]["kind"] != "bot" and (
+            PERSONAL.search(rows[entry["id"]]["text"])
+            or (entry["recipient"]["kind"] == "owner" and (
+                QUESTION.search(rows[entry["id"]]["text"]) or entry["statement"]["state"] == "requested"
+            ))
+        )
+        for entry in addressed
+    )
     stance = "direct" if direct else "observer"
     if risky or personal_unknown:
         # Do not launder a confident but unsupported interpretation into a fact.
-        intent = "Реакция отдельного наблюдателя только на подтверждённые цитаты и стадии событий; при нехватке фактов молчать"
+        intent = (
+            "Исходное сообщение адресовано не боту (вероятно стримеру). Не отвечай за стримера и не пиши отговорки "
+            "«я не знаю, но...». Если есть короткие уместные «5 копеек» от участника чата по самой теме — напиши их; "
+            "если вопрос чисто личный/организационный к стримеру — верни пустой text"
+            if personal_unknown else
+            "Реакция отдельного наблюдателя только на подтверждённые цитаты и стадии событий; при нехватке фактов молчать"
+        )
         roles = tuple(replace(role, subject=rows[role.id]["text"][:240],
                               relation="Связь с исходной цитатой" if role.linked_to else "") for role in plan.source_roles)
         plan = replace(plan, intent=intent, topic=" / ".join(row["text"] for row in selected)[:240], source_roles=roles)
@@ -257,12 +300,21 @@ def contradicts_scene(text, plan, scene, selected):
     rows = {row["sequence"]: row for row in selected}
     entries = scene["messages"]
     # Accept observer opinions and self irony, but not an answer to someone else's
-    # personal second-person question, including a later 'if you meant the owner'.
-    personal_request = any(entry["id"] in plan.basis and entry["recipient"]["kind"] != "bot"
-                           and PERSONAL.search(rows[entry["id"]]["text"]) for entry in entries)
+    # personal second-person question, including a later 'if you meant the owner',
+    # nor a helpless 'I don't know about that, but...' filler to a streamer question.
+    personal_request = any(
+        entry["id"] in plan.basis and entry["recipient"]["kind"] != "bot" and (
+            PERSONAL.search(rows[entry["id"]]["text"])
+            or entry["recipient"]["kind"] == "owner"
+        )
+        for entry in entries
+    )
     personal_possession = (r"у меня(?:-то)?\s+(?:(?:сегодня|теперь|всегда|сейчас|есть|была?|будет|тоже|ещ[её])\s+){0,3}"
                            r"(?:работ\w*|расписание|здоровье|план\w*|парень|девушка|муж|жена|дети|семья)")
-    if personal_request and re.search(r"\b(?:" + personal_possession + r"|мо[яё]\s+(?:работа|расписание|здоровье|парень|девушка)|я\s+(?:(?:сегодня|всегда|сейчас)\s+)?(?:работаю|играю|купил[аи]?|пойду|буду|устал[аи]?|болею|встречаюсь|обещаю)|(?:да|нет)[, ]+я)\b", text, re.I):
+    if personal_request and (
+        re.search(r"\b(?:" + personal_possession + r"|мо[яё]\s+(?:работа|расписание|здоровье|парень|девушка)|я\s+(?:(?:сегодня|всегда|сейчас)\s+)?(?:работаю|играю|купил[аи]?|пойду|буду|устал[аи]?|болею|встречаюсь|обещаю)|(?:да|нет)[, ]+я)\b", text, re.I)
+        or HELPLESS_DISCLAIMER.search(text)
+    ):
         return True
     if any(entry.get("question_state") == "answered" for entry in entries) and re.search(
             r"(?:учись|научись)\s+читать|(?:ты|вы)\s+(?:не чита\w*|игнорир\w*)|читай\s+чат", text, re.I):

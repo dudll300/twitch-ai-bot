@@ -2,7 +2,7 @@
 
 from dataclasses import asdict
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QAbstractSpinBox, QFrame, QGridLayout, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from autonomous import AutoSettings, MINIMUM_VALUES, load_settings, save_settings, validate_settings
 from participation import PARTICIPATION
@@ -137,6 +137,20 @@ class AutonomousPage(QWidget):
             target, position = (grid, index) if index < 2 else (advanced_grid, index - 2)
             target.addWidget(field(title, spin), position // 2, position % 2)
             spin.valueChanged.connect(self._edited)
+        extra_row = (len(PARAMETERS) - 2 + 1) // 2
+        self.allow_unaddressed = ToggleSwitch("Разрешать реплики в общий чат без @ника")
+        self.allow_unaddressed.setAccessibleName("Разрешать реплики в общий чат без @ника")
+        self.allow_unaddressed.setChecked(self.saved.allow_unaddressed)
+        self.allow_unaddressed.toggled.connect(self._edited)
+        advanced_grid.addWidget(self.allow_unaddressed, extra_row, 0, 1, 2)
+        self.selector_model = QLineEdit(self.saved.selector_model)
+        self.selector_model.setPlaceholderText("Пусто — использовать основную модель")
+        self.selector_model.setAccessibleName("Модель выбора ситуации (селектор)")
+        self.selector_model.textChanged.connect(self._edited)
+        advanced_grid.addWidget(field(
+            "Модель выбора ситуации (селектор)", self.selector_model,
+            "Необязательно. Можно указать более лёгкую и быструю модель только для 1-го этапа (выбор ветки или молчание); саму реплику всегда пишет основная модель."
+        ), extra_row + 1, 0, 1, 2)
         options_layout.addLayout(grid)
         self.advanced_disclosure = Disclosure("Расширенные настройки", self.advanced_panel)
         self.advanced_button = self.advanced_disclosure.button
@@ -195,22 +209,25 @@ class AutonomousPage(QWidget):
             self._update_hint()
 
     def _update_hint(self):
-        changed = self.autonomous_prompt.toPlainText() != self.saved.autonomous_prompt or any(
-            widget.value() != getattr(self.saved, key) for key, widget in self.inputs.items())
+        changed = self.dirty
         self.hint.setText("Текст или параметры изменены — нажмите «Сохранить и применить»" if changed else
                           "Инструкции и параметры сохранены")
         self.changed.emit()
 
     @property
     def dirty(self):
-        return self.autonomous_prompt.toPlainText() != self.saved.autonomous_prompt or any(
-            widget.value() != getattr(self.saved, key) for key, widget in self.inputs.items())
+        return (self.autonomous_prompt.toPlainText() != self.saved.autonomous_prompt
+                or self.allow_unaddressed.isChecked() != self.saved.allow_unaddressed
+                or self.selector_model.text().strip() != self.saved.selector_model
+                or any(widget.value() != getattr(self.saved, key) for key, widget in self.inputs.items()))
 
     def revert(self):
         self._loading = True
         try:
             for key, widget in self.inputs.items():
                 widget.setValue(getattr(self.saved, key))
+            self.allow_unaddressed.setChecked(self.saved.allow_unaddressed)
+            self.selector_model.setText(self.saved.selector_model)
             self.autonomous_prompt.setPlainText(self.saved.autonomous_prompt)
         finally:
             self._loading = False
@@ -257,7 +274,9 @@ class AutonomousPage(QWidget):
     def apply(self):
         values = {key: widget.value() for key, widget in self.inputs.items()}
         values.update(enabled=self.enabled.isChecked(), mode=self.mode.currentData(), participation=self.participation.currentData(),
-                      autonomous_prompt=self.autonomous_prompt.toPlainText())
+                      autonomous_prompt=self.autonomous_prompt.toPlainText(),
+                      allow_unaddressed=self.allow_unaddressed.isChecked(),
+                      selector_model=self.selector_model.text())
         try:
             settings = validate_settings(values)
         except ValueError as exc:
@@ -278,6 +297,8 @@ class AutonomousPage(QWidget):
             self.participation.setCurrentIndex(self.participation.findData(defaults.participation))
             for key, widget in self.inputs.items():
                 widget.setValue(getattr(defaults, key))
+            self.allow_unaddressed.setChecked(defaults.allow_unaddressed)
+            self.selector_model.setText(defaults.selector_model)
             self.autonomous_prompt.setPlainText(defaults.autonomous_prompt)
         finally:
             self._loading = False
