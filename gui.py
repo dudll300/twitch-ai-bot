@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from app_version import VERSION
 from autonomous_gui import AutonomousPage
 from configuration import AI_FALLBACK_MODELS, FIELDS, normalize, read_config, invalidate_tokens
 from gui_theme import STYLE
@@ -67,7 +68,7 @@ from ui_widgets import SegmentedControl
 class MainWindow(StudioShell, QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Twitch AI Bot")
+        self.setWindowTitle(f"Twitch AI Bot v{VERSION}")
         self.setWindowIcon(QIcon(str(resource_path("assets/app.ico"))))
         available = available_screen_size()
         self._expanded_minimum = QSize(min(800, available.width() - 24), min(480, available.height() - 48))
