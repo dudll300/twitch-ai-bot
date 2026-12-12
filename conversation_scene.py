@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import re
 
 from privacy import protocol_id
+from participation_gate import message_kind
 
 
 SCENE_RULES = (
@@ -158,22 +159,9 @@ def _statement(row):
     return result
 
 
-def is_explicit_answer(question, answer):
-    """An explicit Twitch reply to a question with substantive non-uncertain text."""
-    if not QUESTION.search(question["text"]) or QUESTION.search(answer["text"]):
+def is_substantive_answer(question, answer):
+    if question['author'] == answer['author'] or not 0 <= answer['time'] - question['time'] <= 180:
         return False
-    if re.search(r"\b(?:не знаю|не уверен\w*|кажется|вроде|возможно|только часть)\b", answer["text"], re.I):
-        return False
-    explicit = bool(question.get("message_id") and answer.get("reply_parent_id") == question["message_id"])
-    if not explicit:
-        return False
-    if question.get("thread_id") and answer.get("thread_id") and question["thread_id"] != answer["thread_id"]:
-        return False
-    cleaned = re.sub(r"^\s*@[a-zA-Z0-9_]{1,25}\s+", "", answer["text"]).strip()
-    return bool(len(cleaned) >= 4 and not ACK.fullmatch(cleaned))
-
-
-def _answer_supported(question, answer):
     if not QUESTION.search(question["text"]) or QUESTION.search(answer["text"]):
         return False
     if re.search(r"\b(?:не знаю|не уверен\w*|кажется|вроде|возможно|только часть)\b", answer["text"], re.I):
@@ -183,9 +171,16 @@ def _answer_supported(question, answer):
         return False
     if question.get("thread_id") and answer.get("thread_id") and question["thread_id"] != answer["thread_id"]:
         return False
+    if explicit:
+        cleaned = re.sub(r'^\s*@[a-zA-Z0-9_]{1,25}\b[\s,:!-]*', '', answer['text']).strip()
+        if message_kind(cleaned) != 'content' or ACK.fullmatch(cleaned):
+            return False
+        if re.fullmatch(r'(?:(?:и )?мне )?тоже (?:интересно|хочу (?:у)?знать|жду ответа)\W*', cleaned, re.I):
+            return False
+        return len(cleaned) >= 4
     related = bool(_terms(question["text"]) & _terms(answer["text"]))
     explanatory = re.search(r"\b(?:потому|за сч[её]т|на старте|бонус\w*|нужно|надо|можно|ответ[: ])", answer["text"], re.I)
-    return bool((explicit or related) and explanatory and not ACK.fullmatch(answer["text"]))
+    return bool(related and explanatory and not ACK.fullmatch(answer["text"]))
 
 
 def validate_links(links, messages):
@@ -199,7 +194,7 @@ def validate_links(links, messages):
             raise ValueError("scene_link_order")
         if not link.evidence or link.evidence.casefold() not in target["text"].casefold():
             raise ValueError("scene_link_evidence")
-        if link.kind == "answer" and not (_answer_supported(source, target) or is_explicit_answer(source, target)):
+        if link.kind == "answer" and not is_substantive_answer(source, target):
             raise ValueError("scene_answer_uncertain")
         if link.kind == "cancels" and not any(p.search(target["text"]) for s, p in MODAL if s in {"cancelled", "averted"}):
             raise ValueError("scene_cancellation_uncertain")
@@ -232,9 +227,7 @@ def build_scene(messages, roles=(), links=()):
                     break
         # Only explicit or substantive explanatory answers establish a local link.
         for previous in reversed(messages[:index]):
-            if not 0 <= row["time"] - previous["time"] <= 180 or previous["author"] == row["author"]:
-                continue
-            if _answer_supported(previous, row):
+            if is_substantive_answer(previous, row):
                 relations.append({"source": previous["sequence"], "target": row["sequence"], "kind": "answer",
                                   "evidence": row["text"][:240]})
                 break

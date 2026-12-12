@@ -128,6 +128,35 @@ class ModerationPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         self.assertFalse(self.executor.futures)
 
+    async def test_deletion_during_initial_history_write_cancels_snapshot(self):
+        entered, release = Event(), Event()
+        def insert(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return 'record'
+        store = Mock()
+        store.add.side_effect = insert
+        self.controller.history_store = store
+        self.controller.receive(line('b', '2', 'other', 'Играю на другом сервере'))
+        task = asyncio.create_task(self.start())
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+            self.controller.receive(clear())
+        finally:
+            release.set()
+        await task
+        self.assertFalse(self.executor.futures)
+        store.update.assert_called_once_with('record', 'cancelled', reason='moderation_cancelled')
+
+    def test_reward_snapshot_matches_published_text_without_sqlite(self):
+        from recent_context import for_reward
+        self.controller.remember_reply('Ответ про босса.', target='viewer', source='reward', user_id='1')
+        rows = self.controller.reward_reply_snapshot()
+        context = for_reward(None, rows, 'channel', 'other', '2', self.now,
+                             question='Почему ты так ответил @viewer?')
+        self.assertEqual([item['text'] for item in context], ['@viewer Ответ про босса.'])
+        self.assertEqual(self.controller.recent_replies[0]['text'], 'Ответ про босса.')
+
     async def test_mid_selector_and_generator_cancel_late_result_and_next_stage(self):
         for mode in ("publish", "preview"):
             self.controller.settings = replace(self.controller.settings, mode=mode)
@@ -312,6 +341,43 @@ class PublicationIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def test_cancel_during_rate_limit_stops_write(self):
+        delivery = bot.RewardDelivery('viewer', '1')
+        self.bot.deliveries['redeem'] = delivery
+        self.bot.last_sent = bot.time.monotonic()
+        async def moderate(delay):
+            delivery.cancel.set()
+        with patch('bot.call_ai', return_value='Попробуй другую тактику.'), patch('bot.asyncio.sleep', side_effect=moderate):
+            await self.worker()
+        self.writer.write.assert_not_called()
+        self.assertFalse(self.bot.histories)
+        self.assertEqual(self.bot.history.page()['rows'][0]['status'], 'cancelled')
+
+    async def test_moderation_during_successful_drain_preserves_status_not_memory(self):
+        delivery = bot.RewardDelivery('viewer', '1')
+        self.bot.deliveries['redeem'] = delivery
+        self.writer.drain.side_effect = delivery.cancel.set
+        with patch('bot.call_ai', return_value='Попробуй другую тактику.'):
+            await self.worker()
+        self.writer.write.assert_called_once()
+        self.assertFalse(self.bot.histories)
+        row = self.bot.history.page()['rows'][0]
+        self.assertEqual(row['status'], 'sent')
+        self.assertEqual(row['reason'], 'moderation_cancelled')
+
+    async def test_moderation_during_drain_does_not_claim_failed_delivery(self):
+        delivery = bot.RewardDelivery('viewer', '1')
+        self.bot.deliveries['redeem'] = delivery
+        async def disconnect():
+            delivery.cancel.set()
+            raise OSError('fixture')
+        self.writer.drain.side_effect = disconnect
+        with patch('bot.call_ai', return_value='Попробуй другую тактику.'):
+            await self.worker()
+        self.writer.write.assert_called_once()
+        self.assertFalse(self.bot.histories)
+        self.assertNotEqual(self.bot.history.page()['rows'][0]['status'], 'sent')
 
     async def test_reward_local_block_cannot_fallback_regenerate_spend_card_or_store_candidate(self):
         bundle = self.bot.local_context.bundle(self.bot.local_context.snapshot(), "")

@@ -271,14 +271,17 @@ class AutonomousPage(QWidget):
         self._update_hint()
         return True
 
-    def apply(self):
+    def draft(self):
         values = {key: widget.value() for key, widget in self.inputs.items()}
         values.update(enabled=self.enabled.isChecked(), mode=self.mode.currentData(), participation=self.participation.currentData(),
                       autonomous_prompt=self.autonomous_prompt.toPlainText(),
                       allow_unaddressed=self.allow_unaddressed.isChecked(),
                       selector_model=self.selector_model.text())
+        return values
+
+    def apply(self):
         try:
-            settings = validate_settings(values)
+            settings = validate_settings(self.draft())
         except ValueError as exc:
             self.advanced_button.setChecked(True)
             self.error.setText(str(exc))

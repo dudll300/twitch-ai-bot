@@ -60,6 +60,13 @@ class SessionOutput:
     def _publish(self, text):
         self.archive.write(text)
         self.archive.flush()
+        self._send_pipe(text)
+
+    def write_private_line(self, line):
+        with self._lock:
+            self._send_pipe(line + '\n')
+
+    def _send_pipe(self, text):
         if self.pipe is not None:
             try:
                 data = memoryview(text.encode("utf-8", errors="replace"))

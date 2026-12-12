@@ -11,6 +11,29 @@ from configuration import env_content
 
 
 class SettingsTests(unittest.TestCase):
+    def test_key_is_bound_to_provider_origin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            values = dict(AI_BASE_URL='https://ONE.invalid/v1', AI_API_KEY='fixture')
+            settings.save_settings(values, '', root, allow_incomplete=True)
+            values.update(AI_API_KEY='', AI_BASE_URL='https://one.invalid:443/v2')
+            settings.save_settings(values, '', root, allow_incomplete=True)
+            saved = settings.load_settings(root)[0]
+            self.assertEqual(saved['AI_API_KEY'], 'fixture')
+            for url in ('https://two.invalid', 'https://one.invalid:8080', ''):
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    settings.save_settings(dict(values, AI_BASE_URL=url), '', root, allow_incomplete=True)
+                self.assertEqual(settings.load_settings(root)[0], saved)
+
+    def test_console_requires_new_key_on_provider_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / '.env'
+            path.write_text(env_content(dict(AI_API_KEY='fixture')), encoding='utf8')
+            with patch('builtins.input', side_effect=['host','helper','client','','https://two.invalid','','']), patch(
+                    'getpass.getpass', side_effect=['', 'replacement']):
+                start.setup(path, force=True)
+            self.assertEqual(start.read_config(path)['AI_API_KEY'], 'replacement')
+
     def test_first_run_fallbacks_can_be_saved_and_cleared(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

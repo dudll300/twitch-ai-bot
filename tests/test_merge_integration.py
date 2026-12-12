@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -110,6 +111,48 @@ class BotTelemetryTests(unittest.IsolatedAsyncioTestCase):
         ready = [row for row in events(self.lines) if row["type"] == "chat" and row["data"]["state"] == "ready"]
         self.assertEqual(len(ready), 3)
         self.assertIn(b"PONG :server\r\n", [call.args[0] for call in writer.write.call_args_list])
+
+    async def test_clearchat_during_generation_cancels_only_affected_rewards(self):
+        reader, writer = asyncio.StreamReader(), AsyncMock()
+        acknowledged, sent = asyncio.Event(), asyncio.Event()
+        started, release = Event(), Event()
+        def write(data):
+            if data.startswith(b'PONG'):
+                acknowledged.set()
+            if data.startswith(b'PRIVMSG #channel :@other '):
+                sent.set()
+        writer.write, writer.close = Mock(side_effect=write), Mock()
+        def listener(*args, **kwargs):
+            fixture = AsyncMock()
+            async def listen():
+                for user, uid, redemption in [('viewer', '123', 'one'), ('viewer', '123', 'two'), ('other', '456', 'three')]:
+                    await args[3](user, uid, 'Как пройти босса?', redemption)
+                await asyncio.Event().wait()
+            fixture.run.side_effect = listen
+            return fixture
+        def generate(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return 'Попробуй другую тактику.'
+        with patch.object(bot, 'get_access_token', return_value='fixture'), patch.object(
+                bot, 'RewardListener', side_effect=listener), patch.object(bot.asyncio, 'open_connection',
+                return_value=(reader, writer)), patch.object(bot, 'call_ai', side_effect=generate) as api:
+            task = asyncio.create_task(self.instance.connection())
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                reader.feed_data(b'@target-user-id=123 :tmi.twitch.tv CLEARCHAT #channel :viewer\r\nPING :sync\r\n')
+                await asyncio.wait_for(acknowledged.wait(), 3)
+                release.set()
+                await asyncio.wait_for(sent.wait(), 6)
+                self.assertNotIn('123', self.instance.histories)
+                self.assertEqual(api.call_count, 2)
+                self.assertEqual(sum(call.args[0].startswith(b'PRIVMSG') for call in writer.write.call_args_list), 1)
+                rows = self.instance.history.page(kind='reward')['rows']
+                self.assertEqual([row['status'] for row in rows if row['viewer'] == 'viewer'], ['cancelled'] * 2)
+            finally:
+                release.set()
+                reader.feed_eof()
+                await asyncio.wait_for(task, 3)
 
     async def test_reward_keeps_one_completion_local_review_and_one_set_of_publication_events(self):
         queue = asyncio.Queue()

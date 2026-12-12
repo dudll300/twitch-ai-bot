@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 import hashlib
+import sys
 from threading import Lock
 import time
 import uuid
@@ -70,7 +71,10 @@ class UiEventEmitter:
             envelope = {"version": 1, "session": self.session, "seq": self.sequence,
                         "time": self.clock(), "type": kind, "data": clean}
             try:
-                self.write(PREFIX + json.dumps(envelope, ensure_ascii=False))
+                write = self.write
+                if kind == 'auth' and 'code' in clean:
+                    write = getattr(sys.stdout, 'write_private_line', write)
+                write(PREFIX + json.dumps(envelope, ensure_ascii=False))
             except Exception:
                 # Display telemetry must never affect publication or queue processing.
                 pass
@@ -84,6 +88,8 @@ def install_ui_events(emitter):
 def emit_ui(kind, **payload):
     if _emitter is not None:
         _emitter.emit(kind, **payload)
+        return True
+    return False
 
 
 @dataclass

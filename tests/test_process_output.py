@@ -1,5 +1,5 @@
 """Worker archive/pipe isolation, ordered lines and chunk-safe UTF-8."""
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -16,6 +16,26 @@ from process_output import ProcessLines, SessionOutput, parent_output
 
 
 class ProcessOutputTests(unittest.TestCase):
+    def test_device_code_reaches_pipe_and_console_but_not_archive(self):
+        import twitch_auth
+        from runtime_events import UiEventEmitter, install_ui_events
+        def authorize(stream):
+            grant = dict(verification_uri='https://www.twitch.tv/activate', user_code='CODE-TEST',
+                         device_code='device', expires_in=60)
+            with redirect_stdout(stream), patch.object(twitch_auth.webbrowser, 'open'), patch.object(
+                    twitch_auth.time, 'sleep'), patch.object(twitch_auth, 'post_form', side_effect=[grant, {}]):
+                twitch_auth.authorize_device('client', set(), 'helper')
+        archive, pipe, console = io.StringIO(), io.BytesIO(), io.StringIO()
+        install_ui_events(UiEventEmitter())
+        try:
+            authorize(SessionOutput(archive, pipe))
+        finally:
+            install_ui_events(None)
+        authorize(console)
+        self.assertNotIn('CODE-TEST', archive.getvalue())
+        self.assertEqual(pipe.getvalue().count(b'CODE-TEST'), 1)
+        self.assertIn('CODE-TEST', console.getvalue())
+
     def test_utf8_can_split_at_every_byte_and_final_line_has_no_newline(self):
         output = ProcessLines()
         for byte in "Привет 🌌\r\nВторая строка\nХвост".encode():

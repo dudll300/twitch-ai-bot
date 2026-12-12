@@ -25,6 +25,7 @@ import uuid
 from ai_client import RequestTrace, clean_text, redact_secret
 from privacy import FragmentGuard, PrivacyAnalysisLimit, PrivacyCheckError, PrivacyViolation, contains_private_data, unsafe_question
 from irc import moderation_event, parse_irc
+from reply_rules import CHAT_MAX_CHARS
 from safety_settings import PolicyStore, policy_scope, run_with_policy, current_policy
 from safety import SafetyBlocked, SafetyReview, review_candidate, validate_publication, publication_guard
 from local_context import LocalBundle, LocalResultError
@@ -324,6 +325,7 @@ class Autonomous:
         self.batch_started = None
         self.last_message_at = 0
         self.pending = None
+        self.preparing = None
         self.reviewing = None
         self.moderation_generation = -1
         self.executor = None
@@ -408,7 +410,7 @@ class Autonomous:
     def interrupt(self):
         with self._state_lock:
             self.generation += 1
-            for pending in (self.pending, self.reviewing):
+            for pending in (self.preparing, self.pending, self.reviewing):
                 if pending is not None and pending.cancel is not None:
                     pending.cancel.set()
             # A reward or settings change closes the old opportunity, even if
@@ -444,7 +446,7 @@ class Autonomous:
                     self.history_store.note_moderation(self.cfg["TWITCH_CHANNEL"], event)
                 removed = self.buffer.moderate(event, self.clock())
                 self.output_fragments.clear(event.user_id or None)
-                active = self.pending or self.reviewing
+                active = self.preparing or self.pending or self.reviewing
                 affected = active is not None and any(event.affects(row) for row in active.messages)
                 if affected or event.kind in ("all", "uncertain"):
                     if active is not None and active.cancel is not None:
@@ -476,13 +478,6 @@ class Autonomous:
                     if self.batch_started is None or now - self.last_message_at > self.settings.max_wait_seconds:
                         self.batch_started = now
                     self.last_message_at = now
-                    latest = self.buffer.messages[-1] if self.buffer.messages else None
-                    bot_login = self.cfg.get("TWITCH_BOT_NAME", "").casefold()
-                    if (self.consecutive_silents > 0 and latest is not None and bot_login
-                            and (bot_login in latest.get("mentions", ())
-                                 or latest.get("reply_parent_login") == bot_login)):
-                        self.consecutive_silents = 0
-                        self.next_check = min(self.next_check, now + self.settings.check_min_seconds)
 
     @state_locked
     def remember_reply(self, text, *, target="", source="autonomous", question="", basis=(), user_id="", source_rows=()):
@@ -498,7 +493,11 @@ class Autonomous:
 
     @state_locked
     def reward_reply_snapshot(self):
-        return tuple(deepcopy(row) for row in self.recent_replies)
+        rows = deepcopy(self.recent_replies)
+        for row in rows:
+            if row['source'] == 'reward' and row['target']:
+                row['text'] = clean_text(f"@{row['target']} {row['text']}", CHAT_MAX_CHARS)
+        return tuple(rows)
 
     def eligible(self, *, new_context=True):
         with self._state_lock:
@@ -798,7 +797,6 @@ class Autonomous:
                             if pending.review_ref is not None:
                                 pending.review_ref[0] = approval
                             if not self.safety_store.is_current(current_policy()):
-                                from dataclasses import replace
                                 approval = replace(approval, status='cancelled', text='', reasons=('policy_changed',))
                                 if pending.review_ref is not None:
                                     pending.review_ref[0] = approval
@@ -885,7 +883,7 @@ class Autonomous:
                         self.event("error", reason=code)
                         self.next_check = self.clock() + max(120, self.settings.check_max_seconds)
             self.reviewing = None
-        if self.pending is not None or self.reviewing is not None or self.clock() < self.next_check:
+        if self.preparing is not None or self.pending is not None or self.reviewing is not None or self.clock() < self.next_check:
             return
         now = self.clock()
         if (not self.eligible() or self.batch_started is None or
@@ -938,14 +936,20 @@ class Autonomous:
         if self.local_manager is not None:
             kwargs.update(local_manager=self.local_manager, local_snapshot=local_snapshot)
         history_ref = [None, None]
+        pending = Pending(None, generation, rows, new_ids, now, cancel, window, local_snapshot,
+                          history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode)
         if self.history_store is not None:
             mode = self.settings.mode
             request_cfg = dict(self.cfg)
-            history_ref[0] = await asyncio.to_thread(self.history_store.add, "autonomous", "generating",
-                channel=request_cfg.get("TWITCH_CHANNEL", ""), model=request_cfg.get("AI_MODEL", ""), mode=mode)
+            self.preparing = pending
+            try:
+                history_ref[0] = await asyncio.to_thread(self.history_store.add, "autonomous", "generating",
+                    channel=request_cfg.get("TWITCH_CHANNEL", ""), model=request_cfg.get("AI_MODEL", ""), mode=mode)
+            finally:
+                self.preparing = None
             if generation != self.generation or not self.connected:
                 await asyncio.to_thread(self.history_store.update, history_ref[0], "cancelled",
-                    reason="Повод отменён до обращения к AI.")
+                    reason='moderation_cancelled' if generation == self.moderation_generation else 'Повод отменён до обращения к AI.')
                 return
         def generated(decision, context):
             # The review snapshot is independent of SQLite journaling. It stays
@@ -966,7 +970,7 @@ class Autonomous:
         from functools import partial
         request = partial(run_with_policy, self.safety_store, policy, self.request)
         future = self.executor.submit(request, dict(self.cfg), rows, self.settings, **kwargs)
-        self.pending = Pending(future, generation, rows, new_ids, now, cancel, window, local_snapshot, history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode)
+        self.pending = replace(pending, future=future)
         self.event("pending", reason="Выбираю один разговор; при уместном поводе подготовлю реплику.")
 
     @state_locked

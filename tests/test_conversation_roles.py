@@ -140,6 +140,9 @@ class SourceRoleTests(unittest.TestCase):
         rows = [message(1, "А чо с вами можно?", message_id="root"),
                 message(2, "@viewer они фуллстак", author="other", user_id="456", reply_parent_id="root")]
         plan = Plan("reply", (1, 2), (1, 2), "viewer", "answer", "Дать разрешение")
+        result, api, _, _ = self.generate(rows, plan)
+        self.assertEqual((result.action, result.reason, api.call_count), ('silent', 'already_answered', 1))
+        rows[1]['text'] = '@viewer не уверен, они фуллстак'
         result, api, data, _ = self.generate(rows, plan, text="Можно, конечно, заходи!")
         self.assertEqual(result.action, "silent")
         roles = data["participation_plan"]["source_roles"]

@@ -248,10 +248,7 @@ class StudioShell:
         self.start_button.setText("Сохранить и запустить" if changed and not self._running_gui else "Запустить бота")
 
     def _validate_live(self, changed):
-        auto = self.autonomous_page
-        values = {key: widget.value() for key, widget in auto.inputs.items()}
-        values.update(enabled=auto.enabled.isChecked(), mode=auto.mode.currentData(), participation=auto.participation.currentData(), autonomous_prompt=auto.autonomous_prompt.toPlainText())
-        for index, validate in ((3, lambda: validate_auto(values)),
+        for index, validate in ((3, lambda: validate_auto(self.autonomous_page.draft())),
                                 (4, lambda: validate_safety(self.safety_page.draft())),
                                 (7, lambda: validate_document(self.local_context_page.raw_document()))):
             if index in changed:

@@ -20,8 +20,8 @@ from reply_rules import CONTENT_SAFETY_RULE
 from conversation_roles import (ROLE_RULES, KINDS, SourceRole, grounded_roles, identity_context,
                                 impersonates_recipient, roles_data, source_hint)
 from ai_client import RequestTrace, TimeoutAIError, TruncatedAIError
-from conversation_scene import (SCENE_RULES, LINK_KINDS, SceneLink, _answer_supported, build_scene,
-                                closed_opportunity, is_explicit_answer, reconcile_plan, contradicts_scene)
+from conversation_scene import (SCENE_RULES, LINK_KINDS, SceneLink, is_substantive_answer, build_scene,
+                                closed_opportunity, reconcile_plan, contradicts_scene)
 from participation_gate import (gate_candidates, greeting_superseded, message_kind,
                                 personal_greeting_answer)
 
@@ -851,9 +851,7 @@ def still_relevant(decision, original, current, new_ids, now, settings, *, obser
         return False
     later = [row for row in current if row["sequence"] > original[-1]["sequence"]]
     if decision.reason == "answer" and later:
-        if any(row["author"] != anchor["author"]
-               and (_answer_supported(anchor, row) or is_explicit_answer(anchor, row))
-               for anchor in anchors for row in later):
+        if any(is_substantive_answer(anchor, row) for anchor in anchors for row in later):
             return False
     if len(later) >= max(3, min(8, settings.context_count // 2)):
         return False

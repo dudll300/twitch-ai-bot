@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from app_version import VERSION
 from autonomous_gui import AutonomousPage
-from configuration import AI_FALLBACK_MODELS, FIELDS, normalize, read_config, invalidate_tokens
+from configuration import AI_FALLBACK_MODELS, FIELDS, normalize, read_config, invalidate_tokens, saved_provider_key
 from gui_theme import STYLE
 from history_gui import HistoryPage
 from local_context_gui import LocalContextPage
@@ -395,7 +395,7 @@ class MainWindow(StudioShell, QMainWindow):
             self._transition.start(previous)
 
     def _test_credentials(self):
-        saved_key = read_config(self._root / ".env").get("AI_API_KEY", "") if not self.api_key.text().strip() else ""
+        saved_key = saved_provider_key(read_config(self._root / '.env'), self.base_url.text()) if not self.api_key.text().strip() else ''
         return credentials(self.base_url.text(), self.api_key.text(), saved_key)
 
     def _runtime_model(self):
@@ -634,7 +634,13 @@ class MainWindow(StudioShell, QMainWindow):
             for name, _ in FIELDS:
                 value = fields[name]
                 if name == "AI_API_KEY" and not value.strip():
-                    value = previous.get(name, "")
+                    value = saved_provider_key(previous, fields['AI_BASE_URL'])
+                    if previous.get(name) and not value:
+                        self._navigate(PAGE_CONNECTION)
+                        self.settings_tabs.setCurrentIndex(0)
+                        message = 'Адрес провайдера изменился. Введите API-ключ для нового адреса.'
+                        field_error(self.api_key, message)
+                        raise ValueError(message)
                 if for_start or value.strip():
                     try:
                         normalize(name, value)

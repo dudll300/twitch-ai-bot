@@ -221,6 +221,17 @@ class NaturalFitTests(unittest.IsolatedAsyncioTestCase):
                                           user_id="2", time=104, reply_parent_id="q1")]
         self.assertTrue(part.still_relevant(answer_decision, original, uncertain_later, {1}, 106, settings))
 
+    def test_explicit_reactions_do_not_close_questions_at_any_stage(self):
+        question = row(1, 'Во сколько стрим?', author='asker', message_id='root')
+        decision = part.Decision('reply', 'Вечером после работы.', 'asker', (1,), 'answer')
+        for text in ('KEKW', '🤣🤣🤣🤣', 'хахаха', 'мне тоже интересно', 'тоже хочу знать', '+1', 'спасибо!'):
+            with self.subTest(text=text):
+                rows = [question, row(2, '@asker ' + text, reply_parent_id='root')]
+                self.assertEqual(build_scene(rows)['messages'][0]['question_state'], 'open')
+                self.assertTrue(part.still_relevant(decision, [question], rows, {1}, 104, auto.AutoSettings()))
+                with self.assertRaisesRegex(ValueError, 'scene_answer_uncertain'):
+                    build_scene(rows, links=(SceneLink(1, 2, 'answer', text),))
+
     def test_helpless_disclaimer_on_streamer_question_is_blocked_but_general_help_stays(self):
         cases = [
             ("Ты будешь сегодня играть в Доту?", "Ну я вообще не знаю про это, но Дота всегда весело."),
@@ -290,7 +301,7 @@ class NaturalFitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gen_a, gen_b)
         self.assertNotIn("Стиль для u0", str(gen_a))
 
-    async def test_consecutive_silents_apply_adaptive_backoff_and_bot_mention_wakes_fast(self):
+    async def test_mentions_and_replies_keep_adaptive_backoff(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             now = [1000.0]
@@ -312,10 +323,10 @@ class NaturalFitTests(unittest.IsolatedAsyncioTestCase):
                     await controller.tick()
                     delays.append(controller.next_check - now[0])
                 self.assertEqual(delays, [18.0, 24.0, 30.0, 36.0])
-                # Direct @helper mention resets silent backoff immediately.
                 controller.receive(":asker!a@h PRIVMSG #host :@helper как игра?")
-                self.assertEqual(controller.consecutive_silents, 0)
-                self.assertLessEqual(controller.next_check - now[0], 12.0)
+                controller.receive('@reply-parent-user-login=helper :other!a@h PRIVMSG #host :что за игра?')
+                self.assertEqual(controller.consecutive_silents, 4)
+                self.assertEqual(controller.next_check - now[0], 36.0)
             finally:
                 controller.close()
 

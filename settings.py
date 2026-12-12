@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from configuration import DEFAULTS, FIRST_RUN_FALLBACK_MODELS, SYSTEM_PROMPT, FIELDS, normalize, read_config, invalidate_tokens, env_content
+from configuration import saved_provider_key
 from paths import data_dir
 from reply_rules import upgrade_generated_prompt
 
@@ -31,7 +32,9 @@ def save_settings(values: dict[str, str], prompt: str, root: Path | None = None,
     for name, _label in (FIELDS if "connection" in sections else ()):
         value = values.get(name, DEFAULTS.get(name, ""))
         if name == "AI_API_KEY" and not value.strip():
-            value = previous.get(name, "")
+            value = saved_provider_key(previous, clean['AI_BASE_URL'])
+            if not value and previous.get(name):
+                raise ValueError('Адрес провайдера изменился. Введите API-ключ для нового адреса.')
         clean[name] = "" if allow_incomplete and not value.strip() else normalize(name, value)
     prompt = upgrade_generated_prompt(prompt.strip())
     if "behavior" in sections and len(prompt) > 20000:

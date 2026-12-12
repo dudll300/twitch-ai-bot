@@ -80,6 +80,21 @@ def main() -> None:
         assert values["AI_FALLBACK_MODELS"] == "backup/model"
         assert values["AI_API_KEY"] == "sk-test"
         assert window.api_key.text() == ""
+        original_url = window.base_url.text()
+        window.base_url.setText('https://another.invalid/v1')
+        try:
+            window._test_credentials()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Saved key reused across origins')
+        assert not window._save_all()
+        window.base_url.setText(original_url)
+        window.prompt.setPlainText('unsaved draft')
+        window.autonomous_page.selector_model.setText('bad model')
+        assert not window._save_all()
+        window.autonomous_page.revert()
+        window._revert_section(1)
         assert (root / "prompt.txt").read_text(encoding="utf-8").strip() == "Новый промпт"
         window._consume("GUI_LOG_TEST\n")
         wait_for(lambda: "GUI_LOG_TEST" in window.log.toPlainText(), "Pipe log did not render")
