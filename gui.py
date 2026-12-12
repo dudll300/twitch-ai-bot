@@ -76,11 +76,11 @@ class MainWindow(StudioShell, QMainWindow):
         self.resize(min(1240, available.width() - 24), min(860, available.height() - 48))
         self.setMinimumSize(self._expanded_minimum)
         self._sidebar_expanded = True
+        self._show_nav_labels = True
         self._root = data_dir()
         self._ui_state = load_ui_state(self._root)
         if (self._root / ".env").exists() and not (self._root / "ui-state.json").exists():
             self._ui_state["setup_done"] = True
-        self._section_bars = {}
         self._running_gui = False
         self._pending_restart = False
         self._restart_pending = False
@@ -143,17 +143,13 @@ class MainWindow(StudioShell, QMainWindow):
         glyph.setPixmap(QIcon(str(resource_path("assets/app.ico"))).pixmap(36, 36))
         glyph.setAccessibleName("Twitch AI Bot")
         mark_layout.addWidget(glyph)
-        # Keep the product name in the full-width top bar.
-        self._brand_labels = []
-
-        side.addSpacing(6)
         self.nav_group = QButtonGroup(self)
         self.nav_buttons = []
         self._sidebar_aux = []
         nav_icons = ("sliders", "sparkles", "users", "messages", "shield", "activity", "flask", "book", "history", "sparkles")
         self._nav_icons = nav_icons
         for index, (name, _) in enumerate(PAGES):
-            button = QPushButton(name.replace("Самостоятельные реплики", "Самостоятельные\nреплики"))
+            button = QPushButton()
             button.setProperty("variant", "nav")
             button.setProperty("sharedNavPill", True)
             button.setIcon(studio_icon(nav_icons[index]))
@@ -166,6 +162,8 @@ class MainWindow(StudioShell, QMainWindow):
         for heading, indices in (("РАБОТА", (5, 8)), ("НАСТРОЙКА БОТА", (1, 2, 3, 7)), ("ИНСТРУМЕНТЫ", (6, 4, 0))):
             group_label = label(heading, "eyebrow")
             self._sidebar_aux.append(group_label)
+            group_label.setContentsMargins(16, 6, 0, 0)
+            side.addWidget(group_label)
             group_label.hide()
             for index in indices:
                 side.addWidget(self.nav_buttons[index])
@@ -176,28 +174,17 @@ class MainWindow(StudioShell, QMainWindow):
         self.status.setObjectName("status")
         self.status.setProperty("state", "idle")
         self.status.setWordWrap(False)
-        profile = QFrame()
-        profile.setObjectName("sidebarProfile")
-        profile_layout = QVBoxLayout(profile)
-        profile_layout.setContentsMargins(14, 14, 14, 14)
-        profile_layout.setSpacing(5)
-        profile_layout.addWidget(label("ВАШ КАНАЛ", "eyebrow"))
-        self.sidebar_channel = label("Канал не выбран", wrap=True)
-        self.sidebar_channel.setObjectName("sidebarChannel")
-        profile_layout.addWidget(self.sidebar_channel)
-        self.sidebar_hint = label("Настройте подключение", "muted", True)
-        self.sidebar_hint.setObjectName("sidebarHint")
-        profile_layout.addWidget(self.sidebar_hint)
-        self._sidebar_profile = profile
-        side.addWidget(profile)
-        profile.hide()
-        side.addSpacing(12)
         folder = QPushButton("Папка с данными")
+        folder.setAccessibleName("Открыть папку с данными")
+        folder.setToolTip(folder.accessibleName())
         folder.setProperty("variant", "quiet")
         folder.setIcon(studio_icon("folder", size=16))
         folder.clicked.connect(self._open_folder)
         self._folder_button = folder
         side.addWidget(folder)
+        version = label(f"v{VERSION}", "eyebrow")
+        version.setAlignment(Qt.AlignCenter)
+        side.addWidget(version)
         shell.addWidget(self.sidebar)
 
         main_area = QWidget()
@@ -207,11 +194,10 @@ class MainWindow(StudioShell, QMainWindow):
         main.setSpacing(0)
         topbar = QFrame()
         self.topbar = topbar
-        topbar.setMinimumHeight(84)
         topbar.setObjectName("topbar")
         header = QHBoxLayout(topbar)
-        header.setContentsMargins(24, 12, 24, 12)
-        header.setSpacing(14)
+        header.setContentsMargins(12, 8, 20, 8)
+        header.setSpacing(10)
         self.menu_button = QPushButton()
         self.menu_button.setIcon(menu_icon())
         self.menu_button.setIconSize(QSize(22, 22))
@@ -219,7 +205,7 @@ class MainWindow(StudioShell, QMainWindow):
         self.menu_button.setFixedSize(40, 40)
         self.menu_button.setCheckable(True)
         self.menu_button.clicked.connect(self._toggle_sidebar)
-        self.menu_button.hide()
+        header.addWidget(self.menu_button)
         header.addWidget(mark)
         wordmark = QHBoxLayout()
         wordmark.setSpacing(7)
@@ -227,13 +213,8 @@ class MainWindow(StudioShell, QMainWindow):
         wordmark.addWidget(self.brand_label)
         header.addLayout(wordmark)
         header.addStretch(1)
-        workspace_heading = QVBoxLayout()
-        workspace_heading.setSpacing(2)
-        self.workspace_channel = label("Ваш канал", "channel", True)
-        self.workspace_channel.setMaximumWidth(200)
-        self.workspace_channel.setMinimumWidth(0)
-        workspace_heading.addWidget(self.workspace_channel)
-        header.addLayout(workspace_heading)
+        self.workspace_channel = label("Ваш канал", "channel")
+        header.addWidget(self.workspace_channel, 0, Qt.AlignVCenter)
         self.status.setMaximumWidth(190)
         header.addWidget(self.status, 0, Qt.AlignVCenter)
         self.start_button = QPushButton("Запустить бота")
@@ -256,8 +237,7 @@ class MainWindow(StudioShell, QMainWindow):
         outer_shell.addWidget(topbar)
         content = QWidget()
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(24, 24, 10, 24)
-        content_layout.setSpacing(22)
+        self._content_layout = content_layout
         self.page_title = label("", "title")
         self.page_description = label("", "muted", True)
         self.orbit_header = OrbitHeader(self.page_title, self.page_description)
@@ -270,18 +250,18 @@ class MainWindow(StudioShell, QMainWindow):
         self.pages.addWidget(self._build_behavior(prompt))
         self.profiles_editor = ProfilesEditor(self._root / "profiles.json")
         self.profiles_editor.test_requested.connect(self._test_profile)
-        self.pages.addWidget(self._section_page(self.profiles_editor, PAGE_VIEWERS))
+        self.pages.addWidget(self.profiles_editor)
         self.autonomous_page = AutonomousPage(self._root)
-        self.pages.addWidget(self._section_page(self.autonomous_page, PAGE_AUTONOMOUS))
+        self.pages.addWidget(self.autonomous_page)
         self.safety_page = SafetyPage(self._root, self._test_credentials, self._runtime_model)
-        self.pages.addWidget(self._section_page(self.safety_page, PAGE_SAFETY))
+        self.pages.addWidget(self.safety_page)
         self.pages.addWidget(self._build_activity())
         self.testing_page = TestingPage(self._test_credentials, self._test_snapshot,
                                         lambda: self.profiles_editor.rows, safety_store=self.safety_page.store,
                                         get_answer_model=lambda: self.model.currentText(), get_diagnostic_model=self._runtime_model)
         self.pages.addWidget(self.testing_page)
         self.local_context_page = LocalContextPage(self._root)
-        self.pages.addWidget(self._section_page(self.local_context_page, PAGE_LOCAL_CONTEXT))
+        self.pages.addWidget(self.local_context_page)
         self.history_page = HistoryPage(self._root)
         self.pages.addWidget(self.history_page)
         self.pages.addWidget(self._build_setup())
@@ -301,16 +281,25 @@ class MainWindow(StudioShell, QMainWindow):
         self.footer = footer
         footer.setObjectName("footer")
         actions = QHBoxLayout(footer)
-        actions.setContentsMargins(28, 14, 28, 14)
-        actions.setSpacing(12)
+        actions.setContentsMargins(20, 6, 20, 6)
+        actions.setSpacing(8)
         self.save_hint = label("Все изменения сохранены", "muted", True)
         actions.addWidget(self.save_hint, 1)
+        self.revert_button = QPushButton("Отменить изменения")
+        self.revert_button.clicked.connect(lambda: self._revert_section(self.pages.currentIndex()))
+        actions.addWidget(self.revert_button)
+        self.section_save_button = QPushButton("Сохранить")
+        self.section_save_button.setProperty("variant", "primary")
+        self.section_save_button.clicked.connect(lambda: self._save_section(self.pages.currentIndex()))
+        actions.addWidget(self.section_save_button)
         self.save_button = QPushButton("Сохранить всё")
         self.save_button.setIcon(studio_icon("save", "#F3F5FA", 16))
-        self.save_button.setToolTip("Сохранить настройки и профили · Ctrl+S")
+        self.save_button.setToolTip("Сохранить все разделы · Ctrl+S")
         self.save_button.clicked.connect(lambda: self._save_all())
         actions.addWidget(self.save_button)
         main.addWidget(footer)
+        self.settings_tabs.currentChanged.connect(self._update_changes)
+        self.pages.currentChanged.connect(self._update_changes)
         shell.addWidget(main_area, 1)
         outer_shell.addWidget(workspace_row, 1)
         self.setCentralWidget(body)
@@ -370,12 +359,26 @@ class MainWindow(StudioShell, QMainWindow):
             self.save_hint.setText(f"Служебный лимит обновлён до {ANSWER_MAX_CHARS} символов — нажмите «Сохранить»")
 
     def _toggle_sidebar(self, expanded):
-        self._set_sidebar(expanded)
+        if self.width() >= 1180:
+            self._show_nav_labels = expanded
+            self._set_sidebar(True, animate=False)
+        else:
+            self._set_sidebar(expanded)
 
     def _set_sidebar(self, expanded, animate=True):
         self._sidebar_expanded = expanded
-        self.menu_button.setChecked(expanded)
-        caption = "Скрыть меню" if expanded else "Показать меню"
+        wide = self.width() >= 1180
+        labels = wide and self._show_nav_labels
+        self.menu_button.setChecked(labels if wide else expanded)
+        caption = ("Свернуть меню" if labels else "Развернуть меню") if wide else ("Скрыть меню" if expanded else "Показать меню")
+        for button in self.nav_buttons:
+            button.setText(button.accessibleName() if labels else "")
+        for heading in self._sidebar_aux:
+            heading.setVisible(labels)
+        self._folder_button.setText("Папка с данными" if labels else "")
+        self.nav_buttons[PAGE_AUTONOMOUS].setMinimumHeight(54 if labels else 0)
+        self.sidebar.panel_width = 206 if labels else 74
+        self.sidebar.panel.setFixedWidth(self.sidebar.panel_width)
         self.menu_button.setToolTip(caption)
         self.menu_button.setAccessibleName(caption)
         self.setMinimumSize(self._expanded_minimum if expanded else self._collapsed_minimum)
@@ -490,7 +493,7 @@ class MainWindow(StudioShell, QMainWindow):
         ai_layout.addWidget(label("Ключ хранится только на этом компьютере.", "muted", True))
         grid.addWidget(ResponsiveColumns(ai, twitch), 0, 0, 1, 2)
         grid.setRowStretch(1, 1)
-        return self._settings_tabs(self._section_page(scroll_page(page), PAGE_CONNECTION))
+        return self._settings_tabs(scroll_page(page))
 
     def _build_behavior(self, prompt):
         page = QWidget()
@@ -549,7 +552,7 @@ class MainWindow(StudioShell, QMainWindow):
                 lambda: self.prompt_builder.set_operation_mode("improve" if index == 2 else "create"),
                 direction=direction)
         self.behavior_mode.currentIndexChanged.connect(mode_changed)
-        return self._section_page(page, PAGE_BEHAVIOR)
+        return page
 
     def _build_activity(self):
         self.dashboard = Dashboard(self._root)
@@ -575,11 +578,9 @@ class MainWindow(StudioShell, QMainWindow):
         except ValueError:
             channel = ""
         channel_caption = f"@{channel}" if channel else "Канал не выбран"
-        self.workspace_channel.setText(channel_caption if self.width() >= 1100 or len(channel_caption) <= 18 else channel_caption[:15] + "…")
+        limit = 190 if self.width() >= 1100 else 132
+        self.workspace_channel.setText(self.workspace_channel.fontMetrics().elidedText(channel_caption, Qt.ElideRight, limit))
         self.workspace_channel.setToolTip(channel_caption)
-        self.sidebar_channel.setText(channel_caption)
-        bot = source.get("TWITCH_BOT_NAME", "").strip()
-        self.sidebar_hint.setText(f"Бот: {bot}" if bot else "Настройте подключение")
         self.inspector_values["channel"].setText(channel_caption)
         self.inspector_values["model"].setText(source.get("AI_MODEL", "").strip() or "Не выбрана")
         self.inspector_values["reward"].setText(source.get("TWITCH_REWARD_TITLE", "").strip() or "Не указана")
@@ -732,19 +733,14 @@ class MainWindow(StudioShell, QMainWindow):
         if not hasattr(self, "nav_buttons"):
             return
         compact = event.size().width() < 1100
-        self.topbar.setMinimumHeight(68 if compact else 84)
+        short = event.size().height() < 760
+        self._content_layout.setContentsMargins(8 if compact else 16, 4 if short else 12, 4, 8 if short else 12)
+        self._content_layout.setSpacing(6 if short else 12)
+        self.orbit_header.set_short(short)
         self.restart_button.setText("" if compact else "Перезапустить")
-        self._side_layout.setContentsMargins(8, 16, 8, 16)
-        for index, button in enumerate(self.nav_buttons):
-            button.setText("")
-        for widget in self._sidebar_aux + self._brand_labels:
-            widget.hide()
-        self._sidebar_profile.hide()
-        self._folder_button.setText("")
-        self._folder_button.setToolTip("Открыть папку с данными")
-        self.sidebar.panel_width = 74
-        self.sidebar.panel.setFixedWidth(self.sidebar.panel_width)
-        self.sidebar.set_expanded(self._sidebar_expanded, animate=False)
+        self._side_layout.setContentsMargins(8, 8, 8, 8)
+        self._side_layout.setSpacing(3 if short else 6)
+        self._set_sidebar(self.width() >= 1180 or self._sidebar_expanded, animate=False)
         if hasattr(self, "dashboard"):
             self._refresh_workspace()
 

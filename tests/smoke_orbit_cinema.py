@@ -89,6 +89,41 @@ def main():
             window = gui.MainWindow()
             window.show()
             window.animations_control.setChecked(False)
+            window.resize(1240, 680)
+            window._navigate(gui.PAGE_SETUP)
+            QTest.qWait(80)
+            assert window.setup_action.width() < 320
+            assert window.menu_button.isVisible() and window.nav_buttons[5].text() == "Эфир"
+            assert not window.workspace_channel.wordWrap()
+            window.resize(800, 480)
+            window.start_button.click()
+            QTest.qWait(80)
+            assert window.channel.visibleRegion().boundingRect().height() == window.channel.height()
+            QTest.keyClicks(window.channel, "streamer")
+            QTest.qWait(80)
+            assert window.channel.visibleRegion().boundingRect().height() == window.channel.height()
+            assert window.footer.isVisible() and not window.save_button.isVisible()
+            window.prompt.setPlainText("draft")
+            assert window.save_button.isVisible()
+            window.revert_button.click()
+            assert window._changed_sections() == [gui.PAGE_BEHAVIOR]
+            window._navigate(gui.PAGE_BEHAVIOR)
+            window.revert_button.click()
+            assert not window._changed_sections()
+            window._navigate(gui.PAGE_LOCAL_CONTEXT)
+            context = window.local_context_page
+            QTest.qWait(50)
+            context.add_button.click()
+            QTest.qWait(50)
+            window.section_save_button.click()
+            QTest.qWait(50)
+            assert context.error.isVisible()
+            assert context.name.visibleRegion().boundingRect().height() == context.name.height()
+            assert context.master_detail.back.isVisible()
+            context.master_detail.back.click()
+            assert context.list.isVisible() and not context.master_detail.back.isVisible()
+            window.revert_button.click()
+            assert not context.error.isVisible()
             for theme in ("dark", "light"):
                 window.theme_control.setCurrentIndex(window.theme_control.findData(theme))
                 for size in (QSize(1240, 860), QSize(800, 480)):
@@ -100,6 +135,7 @@ def main():
                     wait_for(window._transition.isVisible, f"Page transition never started: {theme}, {size}")
                     wait_for(lambda: not window._transition._capture_pending, "Page capture did not settle")
                     assert window._transition._layers, "Native cards must participate in the entrance"
+                    assert window._transition._old.isNull(), "Incoming cards must not blend over outgoing text"
                     QTest.qWait(96)
                     current = window._transition.snapshot().toImage().convertToFormat(QImage.Format_RGBA8888)
                     window._navigate(gui.PAGE_VIEWERS)

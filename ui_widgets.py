@@ -880,6 +880,16 @@ def field(title: str, widget: QWidget, hint: str = "") -> QWidget:
     return container
 
 
+def reveal_field(widget):
+    ancestor = widget.parentWidget()
+    while ancestor is not None:
+        if isinstance(ancestor, QScrollArea) and ancestor.widget() is not None:
+            center = widget.mapTo(ancestor.widget(), widget.rect().center())
+            margin = min(widget.height() // 2 + 12, ancestor.viewport().height() // 2)
+            ancestor.ensureVisible(center.x(), center.y(), 0, margin)
+        ancestor = ancestor.parentWidget()
+
+
 def field_error(widget, message):
     error = getattr(widget, "_field_error", None)
     if error is not None:
@@ -887,11 +897,7 @@ def field_error(widget, message):
         error.setVisible(bool(message))
     widget.setAccessibleDescription(message)
     widget.setFocus()
-    ancestor = widget.parentWidget()
-    while ancestor is not None:
-        if isinstance(ancestor, QScrollArea):
-            QTimer.singleShot(0, lambda area=ancestor, target=widget: area.ensureWidgetVisible(target))
-        ancestor = ancestor.parentWidget()
+    QTimer.singleShot(0, widget, lambda: reveal_field(widget))
 
 
 class Disclosure(QWidget):
@@ -1095,7 +1101,7 @@ class ResponsiveColumns(QWidget):
 
 class MasterDetail(QWidget):
     """Resizable list/detail on desktop, explicit Back navigation on small windows."""
-    def __init__(self, first, second, threshold=760):
+    def __init__(self, first, second, threshold=760, *, back_tabs=None):
         super().__init__()
         self.first, self.second, self.threshold = first, second, threshold
         first.setMinimumWidth(0)
@@ -1111,9 +1117,15 @@ class MasterDetail(QWidget):
         self.detail = QWidget()
         detail = QVBoxLayout(self.detail)
         detail.setContentsMargins(0, 0, 0, 0)
-        self.back = QPushButton("← Назад к списку")
+        self.back = QPushButton("Назад к списку")
         self.back.clicked.connect(lambda: self._show_pane(0))
-        detail.addWidget(self.back)
+        self._back_tabs = back_tabs
+        if back_tabs is None:
+            detail.addWidget(self.back, 0, Qt.AlignLeft)
+        else:
+            back_tabs.setCornerWidget(self.back)
+            back_tabs.currentChanged.connect(self._sync_back)
+            self.stack.currentChanged.connect(self._sync_back)
         detail.addWidget(second, 1)
         self._layout.addWidget(self.splitter, 1)
         self._layout.addWidget(self.stack, 1)
@@ -1147,9 +1159,13 @@ class MasterDetail(QWidget):
             self.splitter.setSizes(self._wide_sizes)
             self.list_scroll.show()
             self.detail.show()
-        self.back.setVisible(small)
+        self._sync_back()
         self.stack.setVisible(small)
         self.splitter.setVisible(not small)
+
+    def _sync_back(self):
+        self.back.setVisible(self._small and (self._back_tabs is None or (
+            self._back_tabs.currentWidget() is self and self.stack.currentIndex() == 1)))
 
     def show_detail(self):
         if self._small:

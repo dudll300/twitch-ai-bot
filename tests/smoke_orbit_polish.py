@@ -116,6 +116,9 @@ def main():
                             context.knowledge_tabs.setCurrentIndex(tab)
                             app.processEvents()
                             heights.append(context.system_card.height())
+                            assert all(not area.isAncestorOf(context.knowledge_tabs) for area in context.findChildren(OrbitScrollArea))
+                            if tab == 0 and size.width() == 1240:
+                                assert not context.stack.currentWidget().verticalScrollBar().maximum(), "Hidden editor stretches empty state"
                         assert max(heights) - min(heights) <= 2, heights
                         assert max(heights) < 115, heights
             assert popup_count >= 20

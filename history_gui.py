@@ -211,7 +211,6 @@ class HistoryPage(GlowSurface):
         self.copy_buttons = []
         for title, editor in (("Копировать вопрос", self.question), ("Копировать ответ", self.answer)):
             button = QPushButton(title)
-            button.setIcon(studio_icon("copy", size=16))
             button.clicked.connect(lambda checked=False, source=editor: QApplication.clipboard().setText(source.toPlainText()))
             copy_row.addWidget(button)
             self.copy_buttons.append(button)
@@ -234,6 +233,7 @@ class HistoryPage(GlowSurface):
         right = scroll_page(detail_page, ambient=False)
         self._detail_transition = PageTransition(right.viewport())
         self.master_detail = MasterDetail(left, right)
+        right.setMinimumWidth(420)
         self.master_detail.restore_sizes([520, 520])
         outer.addWidget(self.master_detail, 1)
 

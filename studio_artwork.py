@@ -42,7 +42,7 @@ class PageTransition(QWidget):
         self._capturing = False
         self._progress, self._generation = 1., 0
         self._motion = QVariantAnimation(self)
-        self._motion.setDuration(480 if kind == "page" else 220 if kind == "caption" else 360)
+        self._motion.setDuration(200 if kind == "page" else 220 if kind == "caption" else 360)
         self._motion.setEasingCurve(QEasingCurve.Linear)
         self._motion.valueChanged.connect(self._advance)
         self._motion.finished.connect(self.finish)
@@ -99,6 +99,8 @@ class PageTransition(QWidget):
             if generation != self._generation or not self.parentWidget().isVisible():
                 return
             self._new = incoming if self.kind == "caption" else self._opaque(incoming)
+            if self.kind == "page":
+                self._old = QPixmap()
             self._collect_layers()
             self.setGeometry(self.parentWidget().rect())
             self._progress = 0.
@@ -208,7 +210,12 @@ class PageTransition(QWidget):
             return
         if self.kind == "caption":
             p.setOpacity(1 - smooth(self._progress / .4))
-        p.drawPixmap(QPointF(0, -3 * progress if self.kind in ("page", "caption") else 0), self._old)
+        if not self._old.isNull():
+            p.drawPixmap(QPointF(0, -3 * progress if self.kind == "caption" else 0), self._old)
+        if self._capture_pending:
+            return
+        if self.kind == "page":
+            progress = .85 + .15 * progress
         if self._layers:
             background = QRegion(self.rect())
             for rect, _, _ in self._layers:
@@ -220,13 +227,10 @@ class PageTransition(QWidget):
             p.restore()
             for rect, patch, delay in self._layers:
                 local = smooth((self._progress - delay) / (1 - delay))
-                p.setOpacity(progress)
-                p.fillRect(rect, QColor(c["bg"]))
                 p.save()
-                p.setOpacity(local)
+                p.setOpacity(.85 + .15 * local)
                 center = rect.center()
-                p.translate(center.x(), center.y() + 16 * (1 - local))
-                p.scale(.985 + .015 * local, .985 + .015 * local)
+                p.translate(center.x(), center.y() + 5 * (1 - local))
                 p.drawPixmap(QPointF(-rect.width() / 2, -rect.height() / 2), patch)
                 p.restore()
         else:
@@ -283,7 +287,8 @@ class OrbitHeader(QFrame):
         self.description = description
         self.setObjectName("orbitHeader")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        self.setMinimumHeight(154)
+        self._short = False
+        self.setMinimumHeight(116)
         self._shift = 0.0
         self._parallax = QPointF()
         self._star_phase = 0.
@@ -307,8 +312,8 @@ class OrbitHeader(QFrame):
         self.caption = QWidget()
         copy = QVBoxLayout(self.caption)
         copy.setContentsMargins(0, 0, 0, 0)
-        copy.setSpacing(8)
-        self.eyebrow = label("СТУДИЯ / ЭФИР", "eyebrow")
+        copy.setSpacing(3)
+        self.eyebrow = label("TWITCH AI BOT  /  СТУДИЯ", "eyebrow")
         copy.addWidget(self.eyebrow)
         copy.addWidget(title)
         copy.addWidget(description)
@@ -316,7 +321,7 @@ class OrbitHeader(QFrame):
         self.caption_transition = PageTransition(self.caption, kind="caption")
         self.stats = QFrame()
         metrics = QHBoxLayout(self.stats)
-        metrics.setContentsMargins(0, 30, 0, 0)
+        metrics.setContentsMargins(0, 0, 0, 0)
         metrics.setSpacing(28)
         self.answers, self.queue = label("0", "heroValue"), label("0", "heroValue")
         for value, caption in ((self.answers, "ответов за эфир"), (self.queue, "в очереди")):
@@ -336,7 +341,6 @@ class OrbitHeader(QFrame):
         if description is not None:
             self.description.setText(description)
         self._stream = stream
-        self.eyebrow.setText("СТУДИЯ / " + title.upper())
         self.stats.setVisible(stream and self.width() >= 650)
         if previous is not None:
             self.caption_transition.start(previous)
@@ -428,12 +432,16 @@ class OrbitHeader(QFrame):
         self._move_pointer(QPointF())
         super().leaveEvent(event)
 
+    def set_short(self, short):
+        self._short = short
+        compact = short or self.width() < 900
+        self.eyebrow.setVisible(not compact)
+        self.layout().setContentsMargins(14, 4 if compact else 8, 14, 10 if compact else 16)
+        self.setMinimumHeight(80 if compact else 116)
+
     def resizeEvent(self, event):
         self.stats.setVisible(self._stream and self.width() >= 650)
-        compact = event.size().width() < 900
-        self.eyebrow.setVisible(not compact)
-        self.layout().setContentsMargins(14, 4 if compact else 16, 14, 10 if compact else 24)
-        self.setMinimumHeight(92 if compact else 154)
+        self.set_short(self._short)
         super().resizeEvent(event)
 
     def paintEvent(self, event):
@@ -538,7 +546,13 @@ class OrbitHeader(QFrame):
         transparent.setAlpha(0)
         fade.setColorAt(0, opaque)
         fade.setColorAt(.42, opaque)
-        fade.setColorAt(.8, transparent)
+        if self.stats.isVisible():
+            shade = QColor(opaque)
+            shade.setAlpha(180)
+            fade.setColorAt(.62, transparent)
+            fade.setColorAt(.8, shade)
+        else:
+            fade.setColorAt(.8, transparent)
         p.setOpacity(1)
         p.setPen(Qt.NoPen)
         p.setBrush(fade)

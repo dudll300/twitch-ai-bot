@@ -61,7 +61,16 @@ def main():
                     assert QFontInfo(editor.empty_copy.font()).family() == "Nunito"
                     assert editor.empty_copy.font().weight() >= 600
                     nav = window.nav_buttons[gui.PAGE_VIEWERS]
-                    assert abs(nav.mapTo(window, nav.rect().center()).x() - 37) <= 3
+                    assert bool(nav.text()) == (size.width() == 1240)
+                    if nav.text():
+                        window.menu_button.click()
+                        QTest.qWait(50)
+                        assert not nav.text()
+                    assert abs(nav.mapTo(window, nav.rect().center()).x() - 37) <= 3, (size, nav.geometry(), window.sidebar.width())
+                    if size.width() == 1240:
+                        window.menu_button.click()
+                        app.processEvents()
+                        assert nav.text() == nav.accessibleName()
             # The empty-state action leads to a real draft, using the existing flow.
             window.resize(1240, 860)
             window._navigate(gui.PAGE_VIEWERS)

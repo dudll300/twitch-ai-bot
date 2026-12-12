@@ -54,7 +54,7 @@ class AutonomousPage(QWidget):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(20)
-        main, main_layout = card("Самостоятельные реплики")
+        main, main_layout = card("Участие в чате")
         controls = QHBoxLayout()
         self.enabled = ToggleSwitch("Включить режим")
         self.enabled.setAccessibleName("Самостоятельные реплики включены")

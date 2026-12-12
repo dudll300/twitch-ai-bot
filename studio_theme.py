@@ -40,9 +40,9 @@ QFrame#sidebar {{ background: {surface}; border-right: 1px solid {border}; }}
 QFrame#topbar {{ background: {surface}; border-bottom: 1px solid {border}; }}
 QFrame#card, QFrame#inspectorCard, QFrame#questionCard {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {panelTop},stop:.55 {surface},stop:1 {panelBottom}); border: 1px solid {border}; border-radius: 16px; }}
 QFrame#footer {{ background: {surface}; border-top: 1px solid {border}; }}
-QFrame#sidebarProfile, QFrame#activityStats {{ background: {raised}; border: 1px solid {border}; border-radius: 12px; }}
+QFrame#activityStats {{ background: {raised}; border: 1px solid {border}; border-radius: 12px; }}
 QLabel {{ background: transparent; border: none; }}
-QLabel[role="title"] {{ font-size: 40px; font-weight: 700; }}
+QLabel[role="title"] {{ font-size: 32px; font-weight: 700; }}
 QLabel[role="section"] {{ font-size: 17px; font-weight: 700; }}
 QLabel[role="emptyTitle"] {{ font-size: 26px; font-weight: 700; }}
 QLabel[role="emptyCopy"] {{ font-size: 15px; font-weight: 600; color: {muted}; }}

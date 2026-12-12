@@ -5,7 +5,7 @@ from dataclasses import replace
 import unicodedata
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QGridLayout, QHBoxLayout, QLineEdit, QListWidgetItem,
     QPushButton, QStackedWidget, QVBoxLayout, QWidget, QTabWidget, QSizePolicy,
@@ -15,7 +15,7 @@ from autonomous_gui import NumberInput
 from local_context import DOCUMENT_NAME, document_raw, load_document, save_document, validate_document
 from ui_widgets import (
     NoWheelComboBox, ScrollListWidget, ScrollPlainTextEdit, ToggleSwitch,
-    card, field, label, scroll_page, Disclosure, MasterDetail,
+    card, field, label, scroll_page, Disclosure, MasterDetail, reveal_field,
 )
 
 
@@ -26,6 +26,7 @@ def _search_text(value):
 from ui_widgets import StudioButton as QPushButton
 from studio_controls import StudioTabs as QTabWidget
 from studio_rows import OrbitRowDelegate
+from studio_surfaces import GlowSurface
 from ui_widgets import panel_badge
 
 class LocalContextPage(QWidget):
@@ -43,10 +44,10 @@ class LocalContextPage(QWidget):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        content = QWidget()
+        content = GlowSurface()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(20)
+        layout.setContentsMargins(14, 10, 14, 6)
+        layout.setSpacing(10)
         system, system_layout = card()
         self.system_card = system
         system.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
@@ -145,7 +146,7 @@ class LocalContextPage(QWidget):
             "Для использования без прямого упоминания отдельно разрешите подбор по ситуации и опишите, когда он уместен. По умолчанию эта возможность выключена.",
             "muted", True))
         empty_layout.addStretch()
-        self.stack.addWidget(empty)
+        self.stack.addWidget(scroll_page(empty, ambient=False))
         editor, editor_layout = card("Карточка")
         header = QHBoxLayout()
         self.editor_title = editor_layout.title_label
@@ -195,14 +196,14 @@ class LocalContextPage(QWidget):
         self.remove_button.setProperty("variant", "danger")
         self.remove_button.clicked.connect(self.remove_card)
         editor_layout.addWidget(self.remove_button, 0, Qt.AlignRight)
-        self.stack.addWidget(editor)
-        self.master_detail = MasterDetail(left, scroll_page(self.stack, ambient=False))
+        self.stack.addWidget(scroll_page(editor, ambient=False))
         tabs = QTabWidget()
+        self.master_detail = MasterDetail(left, self.stack, back_tabs=tabs)
         self.knowledge_tabs = tabs
         tabs.addTab(self.master_detail, "Карточки")
-        tabs.addTab(options, "Использование")
+        tabs.addTab(scroll_page(options, ambient=False), "Использование")
         layout.addWidget(tabs, 1)
-        layout.addWidget(label(
+        options_layout.addWidget(label(
             "До 40 карточек. Ситуационный каталог — до 10 000 символов описаний, общий контекст карточек в запросе вместе с инструкциями и резервом протокола — до 16 000. При превышении сократите описания или выключите подбор по ситуации у части карточек. Карточки добавляют входные токены AI API; дополнительных постоянных запросов для них нет.",
             "muted", True))
         actions = QHBoxLayout()
@@ -211,8 +212,7 @@ class LocalContextPage(QWidget):
         self.apply_button = QPushButton("Применить")
         self.apply_button.clicked.connect(self.apply)
         actions.addWidget(self.apply_button)
-        self.scroll = scroll_page(content)
-        outer.addWidget(self.scroll, 1)
+        outer.addWidget(content, 1)
         outer.addLayout(actions)
         for widget in (self.name, self.aliases, self.meaning, self.situations, self.avoid, self.example):
             widget.textChanged.connect(self._store)
@@ -252,7 +252,6 @@ class LocalContextPage(QWidget):
     def _show_error(self, message):
         self.error.setText(message)
         self.error.show()
-        self.scroll.ensureWidgetVisible(self.error)
 
     def _item_text(self, row):
         return (row["name"].strip() or "Новая карточка") + "\n" + (
@@ -324,7 +323,7 @@ class LocalContextPage(QWidget):
         self.search.clear()
         self._rebuild(len(self.rows) - 1)
         self.name.setFocus()
-        self.scroll.ensureWidgetVisible(self.name)
+        self.stack.currentWidget().ensureWidgetVisible(self.name)
         self._edited()
 
     def remove_card(self):
@@ -377,6 +376,9 @@ class LocalContextPage(QWidget):
             snapshot = validate_document(self.raw_document())
         except (ValueError, TypeError) as exc:
             self._show_error(str(exc))
+            if self.name.isVisible() and not self.name.text().strip():
+                self.name.setFocus()
+                QTimer.singleShot(0, self.name, lambda: reveal_field(self.name))
             return False
         selected_id = self.rows[self.list.currentRow()]["id"] if self.list.currentRow() >= 0 else None
         try:
@@ -400,6 +402,8 @@ class LocalContextPage(QWidget):
             "Тумблер действует сразу для сохранённых карточек.")
 
     def revert(self):
+        self.error.hide()
+        self._show_load_error()
         self._loading = True
         try:
             self._removed = None

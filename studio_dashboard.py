@@ -40,7 +40,7 @@ class Dashboard(QWidget):
         button = QPushButton("Настроить подключения")
         button.setProperty("variant", "primary")
         button.clicked.connect(self.setup_requested.emit)
-        setup.addWidget(button)
+        setup.addWidget(button, 0, Qt.AlignLeft)
         layout.addWidget(self.setup_card)
         self.auth_hint = AuthNotificationBanner()
         layout.addWidget(self.auth_hint)
@@ -132,7 +132,7 @@ class Dashboard(QWidget):
         for text, signal in (("Настройки подключения", self.settings_requested), ("Проверить ответ", self.test_requested)):
             button = QPushButton(text)
             button.clicked.connect(signal.emit)
-            box.addWidget(button)
+            box.addWidget(button, 0, Qt.AlignLeft)
         right = QWidget()
         right_box = QVBoxLayout(right)
         right_box.setContentsMargins(0, 0, 0, 0)

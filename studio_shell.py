@@ -1,14 +1,14 @@
 """Shared desktop actions, onboarding and preference controls."""
 from copy import deepcopy
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QPushButton, QTabWidget,
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (QApplication, QPushButton, QTabWidget,
                               QVBoxLayout, QWidget, QGridLayout)
 
 from configuration import read_config
 from gui_theme import apply_theme, PALETTES
 from studio_icons import studio_icon
-from ui_widgets import menu_icon
+from ui_widgets import menu_icon, reveal_field
 from runtime_events import revision_id
 from local_context import validate_document
 from safety_settings import validate_settings as validate_safety
@@ -24,25 +24,6 @@ from studio_controls import StudioTabs as QTabWidget, OrbitScrollArea
 from studio_motion import SpringMotion
 
 class StudioShell:
-    def _section_page(self, content, index):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(content, 1)
-        row = QHBoxLayout()
-        state = label("Сохранено для следующего запуска" if index in (0, 1, 2) else "Изменения сохранены", "muted", True)
-        row.addWidget(state, 1)
-        revert = QPushButton("Отменить изменения")
-        revert.clicked.connect(lambda: self._revert_section(index))
-        row.addWidget(revert)
-        save = QPushButton("Сохранить" if index in (0, 1, 2) else "Сохранить и применить")
-        save.setProperty("variant", "primary")
-        save.clicked.connect(lambda: self._save_section(index))
-        row.addWidget(save)
-        layout.addLayout(row)
-        self._section_bars[index] = (state, save, revert)
-        return page
-
     def _settings_tabs(self, connection):
         tabs = QTabWidget()
         tabs.setAccessibleName("Настройки приложения")
@@ -148,9 +129,10 @@ class StudioShell:
         self.setup_action = QPushButton()
         self.setup_action.setProperty("variant", "primary")
         self.setup_action.clicked.connect(self._setup_action)
-        layout.addWidget(self.setup_action)
+        layout.addWidget(self.setup_action, 0, Qt.AlignLeft)
         layout.addWidget(label("Проверка AI выполняется только по вашему нажатию и может расходовать баланс. Заполненные поля не подтверждают доступность AI или награды Twitch.", "muted", True))
         controls = QGridLayout()
+        controls.setColumnStretch(2, 1)
         self.setup_back = QPushButton("Назад")
         self.setup_back.clicked.connect(lambda: self._setup_move(-1))
         controls.addWidget(self.setup_back, 0, 0)
@@ -223,29 +205,47 @@ class StudioShell:
             return
         changed = self._changed_sections()
         self._dirty = any(index in changed for index in (0, 1, 2))
-        for index, (state, save, revert) in self._section_bars.items():
-            dirty = index in changed
-            if dirty:
-                caption = "Черновик · после сохранения потребуется перезапуск" if index in (0, 1, 2) and self._running_gui else "Черновик · есть несохранённые изменения"
-            elif index in (0, 1, 2):
-                caption = "Сохранено · требуется перезапуск" if self._pending_restart else "Используется ботом" if self._running_gui else "Сохранено для следующего запуска"
-            else:
-                versions = {3: ("autonomous", self.autonomous_page.revision),
-                            4: ("safety", self.safety_page.applied.version),
-                            7: ("context", self.local_context_page.saved.revision)}
-                section, version = versions[index]
-                confirmed = self._runtime.settings.get(section) == revision_id(version)
-                caption = "Используется ботом" if self._running_gui and confirmed else "Сохранено · ожидается обработка ботом" if self._running_gui else "Сохранено для следующего запуска"
-            state.setText(caption)
-            save.setEnabled(dirty)
-            revert.setEnabled(dirty)
-            save.setVisible(dirty)
-            revert.setVisible(dirty)
-        self.save_hint.setText("Есть изменения: " + ", ".join(SECTION_NAMES[index] for index in changed) if changed else "Есть сохранённые изменения для перезапуска" if self._pending_restart else "Все изменения сохранены")
+        index = self.pages.currentIndex()
+        editor = index in SECTION_NAMES and (index != 0 or self.settings_tabs.currentIndex() == 0)
+        dirty = editor and index in changed
+        startup = index in (0, 1, 2)
+        if dirty:
+            caption = "Черновик · нужен перезапуск" if startup and self._running_gui else "Черновик"
+        elif not editor:
+            caption = "Несохранённые изменения"
+        elif not self._running_gui:
+            caption = "Сохранено для следующего запуска"
+        elif startup:
+            caption = "Сохранено · требуется перезапуск" if self._pending_restart else "Используется ботом"
+        else:
+            versions = {3: ("autonomous", self.autonomous_page.revision),
+                        4: ("safety", self.safety_page.applied.version),
+                        7: ("context", self.local_context_page.saved.revision)}
+            section, version = versions[index]
+            confirmed = self._runtime.settings.get(section) == revision_id(version)
+            caption = "Используется ботом" if confirmed else "Сохранено · ожидается обработка ботом"
+        show_all = any(not editor or number != index for number in changed)
+        if show_all:
+            caption += f" · черновиков: {len(changed)}" if editor and not dirty else f" · разделов: {len(changed)}"
+        self.save_hint.setToolTip(", ".join(SECTION_NAMES[number] for number in changed))
+        self.save_hint.setText(caption)
+        reveal = dirty and (self.revert_button.isHidden() or (show_all and self.save_button.isHidden()))
+        self.section_save_button.setText("Сохранить" if startup else "Сохранить и применить")
+        self.section_save_button.setVisible(dirty)
+        self.revert_button.setVisible(dirty)
+        self.save_button.setVisible(show_all)
         self.save_button.setEnabled(bool(changed))
-        self.footer.setVisible(bool(changed))
+        self.footer.setVisible(editor or bool(changed))
         self.restart_button.setVisible(self._running_gui and self._pending_restart)
-        self.start_button.setText("Сохранить и запустить" if changed and not self._running_gui else "Запустить бота")
+        self.start_button.setToolTip("Сохранить все изменения и запустить бота" if changed else "Запустить бота")
+        if reveal:
+            QTimer.singleShot(0, self, self._reveal_focused_field)
+
+    def _reveal_focused_field(self):
+        target = self.focusWidget()
+        if target is None or not self.pages.isAncestorOf(target) or not target.isVisible():
+            return
+        reveal_field(target)
 
     def _validate_live(self, changed):
         for index, validate in ((3, lambda: validate_auto(self.autonomous_page.draft())),
