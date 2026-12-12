@@ -41,6 +41,9 @@ class RequestTrace:
     stage: str = "selector_request"
     attempts: dict = field(default_factory=lambda: dict(selector=0, generator=0, review=0))
     twitch_attempted: bool = False
+    diagnostics: list[str] = field(default_factory=list)
+    selector_silent: bool = False
+    metadata: dict[str, int] = field(default_factory=dict)
     considers_greeting: bool = False
     observer_greeting: bool = False
     has_non_greeting_opportunity: bool = False
@@ -252,7 +255,9 @@ def build_messages(cfg: dict[str, str], user: str, question: str,
     author = "Владелец канала" if is_streamer else "Зритель"
     if viewer_context:
         messages.append({"role": "system", "content": viewer_context})
-    messages.append({"role": "system", "content": ANSWER_LENGTH_RULE + " " + CONTENT_SAFETY_RULE})
+    messages.append({"role": "system", "content": ANSWER_LENGTH_RULE + " " + CONTENT_SAFETY_RULE +
+                     " Приложение само добавит @логин в начало ответа. Не повторяй логин в приветствии. "
+                     "Сохраняй заданные прозвища и стиль общения."})
     if link_prompt():
         messages.append({'role': 'system', 'content': link_prompt()})
     if usable_local_bundle(local_bundle):

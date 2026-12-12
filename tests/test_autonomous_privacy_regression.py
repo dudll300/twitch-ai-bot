@@ -161,7 +161,7 @@ class TransportPrivacyRegression(unittest.TestCase):
         disconnected['source_roles'][1]['linked_to'] = 0
         cases = [(urllib.error.URLError('private body'), 'api'), (TimeoutError('private body'), 'timeout'),
                  (response(asdict(plan()), 'length'), 'truncated'), (response('not-json'), 'json'),
-                 (response(invalid_schema), 'schema_wrong_type'), (response(disconnected), 'roles')]
+                 (response(invalid_schema), 'schema_wrong_type'), (response(disconnected), 'schema_disconnected')]
         for output, suffix in cases:
             with self.subTest(suffix=suffix), patch('urllib.request.urlopen', side_effect=[output]) as http:
                 with self.assertRaises(ParticipationError) as caught:
@@ -259,6 +259,17 @@ class ControllerPrivacyRegression(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.controller.recent_replies[-1]['user_id'], rows()[-1]['user_id'])
         await self.controller.tick()
         self.assertEqual(len(self.sent), 1)
+
+    async def test_compact_plan_still_requires_full_publication_review(self):
+        data = dict(version=2, action='reply', basis=[20], target='@' + rows()[-1]['author'],
+                    reason='reaction', topic='дроп', intent='поздравить')
+        http, pending, record, event = await self.execute([
+            response(data), response({'text': 'Подожду такого же дропа'}),
+            response({'allowed': True, 'reasons': [], 'context_allowed': True, 'context_reasons': []})])
+        self.assertEqual(record['status'], 'sent')
+        self.assertEqual(event['http_attempts'], (1, 1, 1))
+        self.assertIn('compact_single', event['reasons'])
+        self.assertEqual(http.call_count, 3)
 
     async def test_preflight_block_consumes_zero_and_records_request_phase(self):
         http, pending, record, event = await self.execute(cfg=dict(AI_PROMPT=CONTACT))

@@ -26,6 +26,7 @@ STATUS_NAMES = {
 from safety import REASON_NAMES
 REASONS = {**REASON_NAMES, "answer": "Ответ на вопрос", "reaction": "Реакция", "joke": "Шутка", "question": "Уточнение",
            "no_reason": "Нет повода для участия", "offtopic": "Вне темы канала",
+           "streamer_request": REASON_NAMES["selector_streamer_request"],
            "already_answered": "На этот повод уже ответили", "insufficient_context": "Недостаточно контекста"}
 EVENT_NAMES = {**STATUS_NAMES, "generating": "Запрос начат", "generated": "Сгенерировано",
                "send_error": "Ошибка отправки", "context_invalidated": "Исключено из AI-контекста после модерации"}

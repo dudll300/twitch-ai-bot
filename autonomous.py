@@ -30,8 +30,9 @@ from safety_settings import PolicyStore, policy_scope, run_with_policy, current_
 from safety import SafetyBlocked, SafetyReview, review_candidate, validate_publication, publication_guard
 from local_context import LocalBundle, LocalResultError
 from autonomous_context import capture_autonomous_context
-from participation import (DEFAULT_AUTONOMOUS_PROMPT, Decision, PARTICIPATION, ParticipationError, RequestCancelled, check_basis, parse_decision,
-                           repeats, request_decision, still_relevant)
+from participation import (DEFAULT_AUTONOMOUS_PROMPT, LEGACY_AUTONOMOUS_PROMPTS, Decision, PARTICIPATION,
+                           ParticipationError, RequestCancelled, check_basis, parse_decision, repeats,
+                           request_decision, still_relevant)
 from participation_gate import GREETING_INTERVAL_SECONDS
 
 
@@ -123,6 +124,8 @@ def load_settings(path: Path) -> tuple[AutoSettings, str]:
     if not isinstance(raw, dict) or raw.get("version") != 1:
         raise ValueError("autonomous.json: неизвестный формат настроек.")
     settings = validate_settings(raw.get("settings"))
+    if settings.autonomous_prompt in LEGACY_AUTONOMOUS_PROMPTS:
+        settings = replace(settings, autonomous_prompt=DEFAULT_AUTONOMOUS_PROMPT)
     # Include the actual values so hand-edited files invalidate pending decisions too.
     return settings, str(raw.get("revision", "")) + json.dumps(asdict(settings), sort_keys=True)
 
@@ -279,6 +282,7 @@ class Pending:
     answer_model: str = ''
     request_trace: object = field(default_factory=RequestTrace)
     mode: str = ''
+    base_delay: float | None = None
 
 
 @dataclass
@@ -321,6 +325,9 @@ class Autonomous:
         self.connected = False
         self.last_checked = 0
         self.next_check = 0
+        self.schema_errors = 0
+        self.quota_skips = 0
+        self.quota_checked = 0
         self.consecutive_silents = 0
         self.batch_started = None
         self.last_message_at = 0
@@ -393,19 +400,19 @@ class Autonomous:
             self.recent_candidates.clear()
         self.next_check = self.clock()
         self.consecutive_silents = 0
+        self.schema_errors = 0
+        self.quota_skips = self.quota_checked = 0
         self.event("settings", reason=("Настройки повреждены: режим выключен." if revision == "invalid" else
                    "Режим выключен." if not settings.enabled else
                    "Предпросмотр включён." if settings.mode == "preview" else "Публикация включена."))
 
-    def schedule(self):
-        base = self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
-        if base > 0 and self.consecutive_silents > 0:
-            factor = min(3.0, 1.0 + 0.5 * self.consecutive_silents)
-            cap = max(base, 60 if self.settings.check_max_seconds <= 60 else self.settings.check_max_seconds * 3)
-            delay = min(base * factor, cap)
-        else:
-            delay = base
-        self.next_check = self.clock() + delay
+    def schedule(self, base=None, started_at=None):
+        if base is None:
+            base = self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
+        step = {'active': .05, 'balanced': .10, 'cautious': .15}[self.settings.participation]
+        factor = 1 + step * min(4, self.consecutive_silents)
+        delay = max(base, min(base * factor, .7 * self.settings.reply_ttl_seconds))
+        self.next_check = (self.clock() if started_at is None else started_at) + delay
 
     def interrupt(self):
         with self._state_lock:
@@ -425,6 +432,7 @@ class Autonomous:
         self.connected = True
         self.interrupt()
         self.buffer.reset_session()
+        self.schema_errors = self.quota_skips = self.quota_checked = 0
         self.consecutive_silents = 0
         self.next_check = self.clock()
 
@@ -475,6 +483,8 @@ class Autonomous:
             if self.connected and self.settings.enabled:
                 now = self.clock()
                 if self.buffer.add_irc(line, self.cfg["TWITCH_CHANNEL"], self.cfg["TWITCH_BOT_NAME"], now, self.settings):
+                    if now - self.last_message_at > self.settings.active_seconds:
+                        self.consecutive_silents = 0
                     if self.batch_started is None or now - self.last_message_at > self.settings.max_wait_seconds:
                         self.batch_started = now
                     self.last_message_at = now
@@ -696,10 +706,23 @@ class Autonomous:
                                       'error' if status in {'error', 'send_error'} else 'cancelled', '',
                                       (reason,) if reason else (), stage=pending.request_trace.stage)
             if review is not None:
-                review = replace(review, http_attempts=pending.request_trace.counts(),
-                                 twitch_attempted=pending.request_trace.twitch_attempted)
+                trace = pending.request_trace
+                review = replace(review, http_attempts=trace.counts(), twitch_attempted=trace.twitch_attempted,
+                                 reasons=review.reasons + tuple(trace.diagnostics),
+                                 context_metadata=review.context_metadata + tuple(trace.metadata.items()))
                 await asyncio.to_thread(self.history_store.safety_event,
                     "preview" if mode == "preview" else "autonomous", review, record_id=record_id)
+
+    async def record_selector_skip(self, reason, expired=0):
+        if self.history_store is None:
+            return
+        review = SafetyReview('cancelled', '', (reason,), stage='selector_request',
+                              http_attempts=(0, 0, 0), twitch_attempted=False,
+                              context_metadata=(('ttl_skips', expired), ('quota_skips', self.quota_skips),
+                                                ('backoff', self.consecutive_silents), ('candidates', 0)))
+        self.quota_skips = 0
+        await asyncio.to_thread(self.history_store.safety_event,
+                                'preview' if self.settings.mode == 'preview' else 'autonomous', review)
 
     async def tick(self):
         if self.history_store is not None:
@@ -735,10 +758,18 @@ class Autonomous:
                 # Consume completion even if publication has become ineligible.
                 # Its failure code is evidence; a successful stale result still cannot publish.
                 completion_error = None
+                cooldown = False
                 try:
                     result = pending.future.result()
                 except Exception as exc:
                     completion_error = exc
+                schema_error = isinstance(completion_error, ParticipationError) and (
+                    completion_error.code.startswith('autonomous_selection_schema') or
+                    completion_error.code in {'autonomous_selection_json', 'autonomous_selection_roles'})
+                if schema_error and pending.generation == self.generation:
+                    self.schema_errors += 1
+                elif pending.request_trace.attempts['selector'] or pending.request_trace.selector_silent:
+                    self.schema_errors = 0
                 if completion_error is None and not current():
                     await self.finish_history(pending, "skipped", reason=cancellation_reason('cancelled'))
                     self.event("error" if self.quota_error else "skipped", reason=(
@@ -808,8 +839,8 @@ class Autonomous:
                         if self.last_text:
                             previous.append(self.last_text)
                         if decision.action == "silent":
-                            self.consecutive_silents += 1
-                            self.schedule()
+                            if pending.request_trace.selector_silent:
+                                self.consecutive_silents = min(4, self.consecutive_silents + 1)
                             await self.finish_history(pending, "silent", decision=decision)
                             self.event("silent", action=decision.action, reason=decision.reason)
                         elif not valid() or (decision.action == "reply" and not decision.target and not self.settings.allow_unaddressed):
@@ -881,14 +912,30 @@ class Autonomous:
                         await self.finish_history(pending, "send_error" if code == "autonomous_send" else "error", reason=code)
                         # Raw rejected provider payloads and credentials are never retained.
                         self.event("error", reason=code)
-                        self.next_check = self.clock() + max(120, self.settings.check_max_seconds)
+                        if not schema_error or self.schema_errors >= 3:
+                            cooldown = True
+                            self.next_check = self.clock() + max(120, self.settings.check_max_seconds)
+                            self.schema_errors = 0
+            if not cooldown and pending.generation == self.generation:
+                self.schedule(pending.base_delay, pending.started_at)
             self.reviewing = None
         if self.preparing is not None or self.pending is not None or self.reviewing is not None or self.clock() < self.next_check:
             return
         now = self.clock()
-        if (not self.eligible() or self.batch_started is None or
-                (now - self.last_message_at < self.settings.settle_seconds
-                 and now - self.batch_started < self.settings.max_wait_seconds)):
+        if not self.settings.enabled or self.batch_started is None:
+            return
+        if not self.eligible():
+            if len(self.requests) >= self.settings.request_hourly_limit or len(self.quota) >= self.settings.hourly_limit:
+                first_skip = not self.quota_checked
+                self.quota_skips += max(0, self.buffer.sequence - max(self.last_checked, self.quota_checked))
+                self.quota_checked = self.buffer.sequence
+                if first_skip and self.quota_skips:
+                    reason = ('quota_exhausted' if len(self.requests) >= self.settings.request_hourly_limit
+                              else 'publication_quota_exhausted')
+                    await self.record_selector_skip(reason)
+            return
+        if (now - self.last_message_at < self.settings.settle_seconds
+                and now - self.batch_started < self.settings.max_wait_seconds):
             return
         policy = self.safety_store.snapshot()
         if policy.error:
@@ -903,16 +950,23 @@ class Autonomous:
         rows = tuple(dict(row) for row in self.buffer.fresh(now, self.settings))
         new_ids = frozenset(row["sequence"] for row in rows if row["sequence"] > self.last_checked
                             and now - row["time"] <= self.settings.reply_ttl_seconds)
+        expired = sum(row['sequence'] > self.last_checked for row in rows) - len(new_ids)
         self.last_checked = rows[-1]["sequence"]
         self.batch_started = None
+        self.quota_checked = 0
         if not new_ids:
+            if expired:
+                await self.record_selector_skip('ttl_expired', expired)
             return
-        self.schedule()
+        base_delay = self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
         if self.executor is None:
             self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autonomous-ai")
         # Recognition and HTTP both run in the same background worker, never in IRC's event loop.
         generation, cancel = self.generation, Event()
         request_trace = RequestTrace()
+        request_trace.metadata.update(new_messages=len(new_ids), candidates=0, backoff=self.consecutive_silents,
+                                      ttl_skips=expired, quota_skips=self.quota_skips)
+        self.quota_skips = 0
         selected_plan = None
         request_channel = self.cfg.get('TWITCH_CHANNEL', '').casefold()
         deadline = min(now + self.settings.reply_ttl_seconds,
@@ -937,7 +991,7 @@ class Autonomous:
             kwargs.update(local_manager=self.local_manager, local_snapshot=local_snapshot)
         history_ref = [None, None]
         pending = Pending(None, generation, rows, new_ids, now, cancel, window, local_snapshot,
-                          history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode)
+                          history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode, base_delay)
         if self.history_store is not None:
             mode = self.settings.mode
             request_cfg = dict(self.cfg)

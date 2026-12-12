@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import autonomous as auto
+from ai_client import RequestTrace, build_messages
 from conversation_roles import SourceRole
 from conversation_scene import SceneLink, build_scene
 from memory import viewer_for
@@ -301,6 +302,63 @@ class NaturalFitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gen_a, gen_b)
         self.assertNotIn("Стиль для u0", str(gen_a))
 
+    def test_compact_selector_http_and_target(self):
+        data = dict(version=2, action='reply', basis=[1], target=' @Viewer ', reason='reaction',
+                    topic='победа', intent='поздравить')
+        rows = [row(1, 'Наконец победил босса!')]
+        trace = RequestTrace()
+        raw = '```json\n' + json.dumps(data) + '\n```'
+        first = io.BytesIO(json.dumps({'choices': [{'message': {'content': raw}}]}).encode())
+        with patch('urllib.request.urlopen', side_effect=[first, response({'text': 'Заслуженная победа!'})]) as calls:
+            result = part.request_decision(self.cfg, rows, auto.AutoSettings(), request_trace=trace)
+        self.assertEqual((result.target, result.basis, calls.call_count), ('viewer', (1,), 2))
+        selector = json.loads(calls.call_args_list[0].args[0].data)['messages']
+        rules = ' '.join(item['content'] for item in selector if item['role'] == 'system')
+        self.assertIn('"target":"viewer"', rules)
+        self.assertNotIn('"target":"@viewer"', rules)
+        self.assertTrue({'compact_single', 'normalized_target', 'unwrapped_json'} <= set(trace.diagnostics))
+        for target in (None, '@', ' ', '@@viewer', 'someone'):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                part.check_plan(part.parse_plan(json.dumps(dict(data, target=target))), rows, {1})
+        for invalid in ('comment ' + raw, raw + ' text', json.dumps(dict(data, basis=[1, 2])),
+                        '{"action":"silent","action":"silent","reason":"no_reason"}'):
+            with self.assertRaises(ValueError):
+                part.parse_plan(invalid)
+
+    def test_missing_roles_need_structural_links(self):
+        data = dict(version=2, action='reply', basis=[2], conversation=[1, 2], target='', reason='reaction',
+                    topic='победа', intent='поздравить', links=[], stance='observer')
+        rows = [row(1, 'Босс повержен!', message_id='first'), row(2, 'После ста попыток!')]
+        plan = part.parse_plan(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'disconnected'):
+            part.check_plan(plan, rows, {2})
+        rows[1]['reply_parent_id'] = 'first'
+        part.check_plan(plan, rows, {2})
+        rows[0]['text'] = '@helper Босс повержен!'
+        trace = RequestTrace()
+        with patch('urllib.request.urlopen', side_effect=[response(dict(data, basis=[1, 2], stance='direct')),
+                                                         response({'text': 'Заслуженная победа!'})]) as calls:
+            part.request_decision(self.cfg, rows, auto.AutoSettings(), request_trace=trace)
+        payload = json.loads(json.loads(calls.call_args_list[1].args[0].data)['messages'][-1]['content'])
+        self.assertEqual(payload['participation_mode'], 'observer_reaction')
+        self.assertEqual(payload['participation_plan']['stance'], 'observer')
+        self.assertIn('roles_filled', trace.diagnostics)
+        roles = (SourceRole(1, 'bot'), SourceRole(2, 'owner'))
+        self.assertTrue(part.impersonates_recipient('Подожду!', roles, (1, 2), [row(2, 'Подожди!')]))
+
+    def test_only_exact_factory_prompts_migrate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'autonomous.json'
+            for old in part.LEGACY_AUTONOMOUS_PROMPTS:
+                for prompt in (old, old + ' '):
+                    auto.save_settings(path, replace(auto.AutoSettings(), autonomous_prompt=prompt))
+                    self.assertEqual(auto.load_settings(path)[0].autonomous_prompt,
+                                     part.DEFAULT_AUTONOMOUS_PROMPT if prompt == old else prompt)
+
+    def test_reward_runtime_mention(self):
+        messages = build_messages(self.cfg, 'viewer', 'Как дела?')
+        self.assertTrue(any('приложение само добавит @логин' in item['content'].lower() for item in messages))
+
     async def test_mentions_and_replies_keep_adaptive_backoff(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -320,13 +378,20 @@ class NaturalFitTests(unittest.IsolatedAsyncioTestCase):
                     controller.pending = auto.Pending(fut, controller.generation, tuple(controller.buffer.messages),
                                                       frozenset({controller.buffer.sequence}), now[0],
                                                       history_ref=[None, None], review_ref=[None])
+                    controller.pending.request_trace.selector_silent = True
                     await controller.tick()
                     delays.append(controller.next_check - now[0])
-                self.assertEqual(delays, [18.0, 24.0, 30.0, 36.0])
+                self.assertEqual([round(delay, 1) for delay in delays], [13.2, 14.4, 15.6, 16.8])
                 controller.receive(":asker!a@h PRIVMSG #host :@helper как игра?")
                 controller.receive('@reply-parent-user-login=helper :other!a@h PRIVMSG #host :что за игра?')
                 self.assertEqual(controller.consecutive_silents, 4)
-                self.assertEqual(controller.next_check - now[0], 36.0)
+                self.assertAlmostEqual(controller.next_check - now[0], 16.8)
+                controller.choose_delay = lambda low, high: high
+                controller.schedule()
+                self.assertEqual(controller.next_check - now[0], 21)
+                now[0] += 100
+                controller.receive(':new!v@h PRIVMSG #host :Наконец победа!')
+                self.assertEqual(controller.consecutive_silents, 0)
             finally:
                 controller.close()
 

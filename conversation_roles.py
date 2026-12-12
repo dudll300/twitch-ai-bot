@@ -186,7 +186,7 @@ def roles_data(roles):
 def impersonates_recipient(text, roles, basis, selected=()):
     """Small high-precision guard; broader semantic boundaries live in both AI stages."""
     recipients = [role for role in roles if role.id in basis]
-    if not recipients or any(role.kind == "bot" for role in recipients):
+    if not recipients or all(role.kind == "bot" for role in recipients):
         return False
     # General observer opinions ('согласна', 'думаю') remain available.
     directed = {role.id for role in recipients if role.kind in {'owner', 'viewer', 'unknown'}}

@@ -28,6 +28,6 @@ class AppVersionTests(unittest.TestCase):
         stream = io.StringIO()
         with patch("app_version.build_id", return_value="abcdef0"), patch("sys.stdout", stream):
             app_version.log_startup()
-        self.assertEqual(app_version.VERSION, "0.7.1")
+        self.assertEqual(app_version.VERSION, "0.7.2")
         self.assertIn(f"version={app_version.VERSION} commit=abcdef0", stream.getvalue())
         self.assertRegex(stream.getvalue(), r"started_at=\d{4}-\d\d-\d\dT.*\+00:00 log_timezone=UTC")

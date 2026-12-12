@@ -149,6 +149,10 @@ class MessageHistory:
             metadata = {key: value for key, value in review.context_metadata
                         if key in {'reward_pairs', 'autonomous_replies', 'truncated'}
                         and type(value) in (int, bool) and 0 <= value <= 10}
+            if scenario != 'reward':
+                metadata.update({key: min(value, 65535) for key, value in review.context_metadata
+                                 if key in {'new_messages', 'candidates', 'backoff', 'ttl_skips', 'quota_skips'}
+                                 and type(value) is int and value >= 0})
             connection.execute('INSERT INTO safety_events(time,scenario,record_id,status,stage,reasons,ai_attempted,model,seconds,policy_version,http_attempts,twitch_attempted,context_metadata) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (self.clock(), scenario, record_id, review.status, stage, json.dumps(reasons),
                  int(review.ai_attempted), model, review.seconds, review.policy_version[:64],

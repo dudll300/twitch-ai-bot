@@ -93,11 +93,39 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
         parse.assert_not_called()
         self.assertEqual(self.executor.calls, [])
 
+    async def test_disabled_stale_batch_does_not_report_quota(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
+        self.configure(hourly_limit=0)
+        self.chat()
+        self.controller.settings = replace(self.controller.settings, enabled=False)
+        await self.start_check()
+        self.assertEqual(self.controller.quota_checked, 0)
+        self.assertFalse(store.safety_recent())
+        self.assertFalse(self.executor.calls)
+
     async def test_zero_hourly_limit_prevents_ai_checks(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
         self.configure(hourly_limit=0, pause_seconds=0)
         self.chat()
         await self.start_check()
+        await self.controller.tick()
+        self.assertEqual(len(store.safety_recent()), 1)
+        self.assertEqual(store.safety_recent()[0]['context_metadata']['quota_skips'], 3)
         self.assertFalse(self.controller.eligible())
+        self.assertEqual(self.executor.calls, [])
+
+    async def test_expired_batch_logs_only_counters(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
+        self.chat(prefix='fixture_private')
+        self.now += 31
+        await self.controller.tick()
+        event = store.safety_recent()[0]
+        self.assertEqual(event['context_metadata']['ttl_skips'], 3)
+        self.assertEqual(event['http_attempts'], (0, 0, 0))
+        self.assertNotIn('fixture_private', str(event))
         self.assertEqual(self.executor.calls, [])
 
     async def test_profiles_are_resolved_in_background_and_paid_priority_stays_in_force(self):
@@ -232,6 +260,35 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
         self.executor.futures[0].set_result(self.reply("Старый ответ", "joke"))
         await self.controller.tick()
         self.assertEqual(self.sent, [])
+
+    async def test_schema_cooldown_only_after_three_failures_on_distinct_batches(self):
+        for attempt in range(3):
+            self.chat(prefix=f'Сцена {attempt}')
+            self.now += 20
+            await self.controller.tick()
+            self.assertEqual(len(self.executor.calls), attempt + 1)
+            self.executor.futures[-1].set_exception(auto.ParticipationError('autonomous_selection_schema_disconnected'))
+            await self.controller.tick()
+            self.assertEqual(self.controller.consecutive_silents, 0)
+            self.assertEqual(self.controller.next_check - self.now, 120 if attempt == 2 else 12)
+            await self.controller.tick()
+            self.assertEqual(len(self.executor.calls), attempt + 1)
+
+    async def test_gate_does_not_delay_next_fresh_batch_or_store_text(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
+        self.chat(prefix='fixture_private')
+        await self.start_check()
+        trace = self.controller.pending.request_trace
+        trace.diagnostics.append('gate_no_candidate')
+        self.executor.futures[-1].set_result(auto.Decision('silent', reason='no_reason'))
+        await self.controller.tick()
+        self.assertEqual(self.controller.consecutive_silents, 0)
+        event = store.safety_recent()[0]
+        self.assertIn('gate_no_candidate', event['reasons'])
+        self.assertEqual(event['context_metadata']['new_messages'], 3)
+        self.assertNotIn('fixture_private', str(store.detail(event['record_id'])))
+        self.assertNotIn('fixture_private', str(event))
 
     async def test_ai_error_and_invalid_reply_are_skipped_with_backoff(self):
         self.chat()

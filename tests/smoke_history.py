@@ -70,7 +70,7 @@ def main():
                 "basis": [1], "intent": "Коротко поздравить с победой",
                 "request_messages": [{"role": "system", "content": "Отвечай дружелюбно. private-key"}]})
         store.update(preview, "preview")
-        silent = store.add("autonomous", "silent", action="silent", reason="no_reason")
+        silent = store.add("autonomous", "silent", action="silent", reason="streamer_request")
         window = window_at(root)
         page = window.history_page
         assert window.nav_buttons[gui.PAGE_HISTORY].accessibleName() == "История"
@@ -78,6 +78,9 @@ def main():
         assert page.entries.count() == 50
         assert page.context_card.isHidden()
         assert page.answer.toPlainText() == "Бот решил промолчать."
+        assert page.reason.text() == 'Вопрос или просьба только к стримеру'
+        window.autonomous_page.push_event({'status': 'silent', 'action': 'silent', 'reason': 'streamer_request'})
+        assert page.reason.text() in window.autonomous_page.log.toPlainText()
         select(page, preview)
         assert not page.context_card.isHidden()
         assert page.context.isHidden()

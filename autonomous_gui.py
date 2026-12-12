@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QAbstractSpinBox, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from autonomous import AutoSettings, MINIMUM_VALUES, load_settings, save_settings, validate_settings
+from safety import REASON_NAMES
 from participation import PARTICIPATION
 from ui_widgets import NoWheelComboBox, ScrollPlainTextEdit, ToggleSwitch, card, field, label, scroll_page, Disclosure
 
@@ -321,6 +322,7 @@ class AutonomousPage(QWidget):
         status = statuses.get(event.get("status"), "Событие")
         action = actions.get(event.get("action"), "")
         reasons = {"no_reason": "Нет уместного повода.", "offtopic": "Постороннее задание или тема.",
+                   "streamer_request": REASON_NAMES["selector_streamer_request"] + ".",
                    "already_answered": "Вопрос уже закрыт.", "insufficient_context": "Недостаточно контекста."}
         reason = event.get("reason", "")
         body = event.get("text") or reasons.get(reason, reason) or "Без реплики."

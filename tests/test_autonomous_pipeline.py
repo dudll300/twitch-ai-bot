@@ -96,6 +96,27 @@ class PipelineControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(len(self.controller.requests), 3)
 
+    async def test_fresh_message_survives_silence_streak(self):
+        from message_history import MessageHistory
+        self.controller.history_store = MessageHistory(self.root)
+        auto.save_settings(self.root / 'autonomous.json', replace(self.settings, check_min_seconds=12, check_max_seconds=20))
+        self.controller.refresh()
+        self.controller.choose_delay = lambda low, high: high
+        self.controller.consecutive_silents = 3
+        await self.start()
+        self.execute(plan=Plan('silent', reason='streamer_request'))
+        await self.controller.tick()
+        event = self.controller.history_store.safety_recent()[0]
+        self.assertIn('selector_streamer_request', event['reasons'])
+        self.assertEqual(event['context_metadata']['candidates'], 3)
+        self.assertEqual(event['http_attempts'], (1, 0, 0))
+        self.assertEqual(self.controller.next_check, self.now + 21)
+        self.now += 1
+        self.controller.receive(line('another', 'Наконец выпал редкий меч!'))
+        self.now += 20
+        await self.controller.tick()
+        self.assertEqual(self.controller.pending.new_ids, {4})
+
     async def test_reward_between_stages_closes_opportunity_and_skips_second_call(self):
         await self.start()
         calls = self.execute(after_selection=self.controller.interrupt)
