@@ -1,19 +1,23 @@
 from safety_fakes import stub_reviews
 import asyncio
+from contextlib import closing
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 import json
 from pathlib import Path
+import sqlite3
 from threading import Event
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 import autonomous
+import app_version
 import bot
 from local_context import LocalResultError
 from message_history import HistoryReadError, MessageHistory
 from participation import Plan
+from safety import SafetyReview
 
 
 class StorageTests(unittest.TestCase):
@@ -24,6 +28,37 @@ class StorageTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_session_provenance_is_lazy_and_unique_across_writes_and_reopen(self):
+        with patch("app_version.build_id", side_effect=["abcdef0", "0123456"]) as build:
+            first = MessageHistory(self.root, clock=lambda: 100.)
+            self.assertFalse(first.path.exists())
+            build.assert_not_called()
+            first.safety_event("autonomous", SafetyReview("cancelled", "", ("ttl_expired",)))
+            record = first.add("reward", "generating")
+            first.update(record, "sent")
+            self.assertEqual(build.call_count, 1)
+            second = MessageHistory(self.root, clock=lambda: 200.)
+            self.assertEqual(second.detail(record)["status"], "sent")
+            self.assertEqual(build.call_count, 1)
+            second.add("autonomous", "silent")
+        with closing(sqlite3.connect(first.path)) as conn:
+            rows = conn.execute("SELECT session, started, version, commit_id FROM sessions ORDER BY started").fetchall()
+            self.assertEqual(rows, [(first.session, 100., app_version.VERSION, "abcdef0"),
+                                    (second.session, 200., app_version.VERSION, "0123456")])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM records JOIN sessions USING(session)").fetchone()[0], 2)
+
+    def test_numeric_timing_metadata_is_allowlisted_only_for_automatic_scenarios(self):
+        valid = dict(selector_ms=14, generator_ms=72, review_ms=40, ttl_left_ms=27000,
+                     http_timeout_ms=8000, creative_used=1)
+        review = SafetyReview("allowed", "PRIVATE_CANDIDATE", ("PRIVATE_CHAT",),
+                              context_metadata=tuple(valid.items()) + (("PRIVATE_PROMPT", 1), ("review_ms", "PRIVATE_TEXT"),
+                                  ("generator_ms", -2), ("selector_ms", True), ("creative_used", 2)))
+        for scenario in ("autonomous", "preview", "reward"):
+            self.store.safety_event(scenario, review)
+            event = self.store.safety_recent()[0]
+            self.assertEqual(event["context_metadata"], valid if scenario != "reward" else None)
+            self.assertNotIn("PRIVATE", str(event))
 
     def test_reopen_preserves_full_unicode_and_delivery_after_session_log_reset(self):
         question = "Многострочный запрос\n" + "вопрос " * 100
@@ -45,6 +80,13 @@ class StorageTests(unittest.TestCase):
         self.store.update(record, "silent", context={"conversation": ["other private chat"]})
         self.assertIsNone(self.store.detail(record)["context"])
         self.assertNotIn(b"private chat", self.store.path.read_bytes())
+
+    def test_autonomous_cancellation_clears_previous_context(self):
+        for status in ("skipped", "cancelled"):
+            with self.subTest(status=status):
+                record = self.store.add("autonomous", "generated", mode="preview", context={"conversation": ["old"]})
+                self.store.update(record, status, context=None)
+                self.assertIsNone(self.store.detail(record)["context"])
 
     def test_secrets_are_redacted_before_storage_in_every_field_and_nested_context(self):
         secret = 'secret"value'
@@ -365,3 +407,7 @@ class AutonomousHistoryTests(unittest.IsolatedAsyncioTestCase):
         row = self.store.detail(self.store.page()["rows"][0]["id"])
         self.assertEqual(row["status"], "cancelled")
         self.assertIsNone(row["context"])
+        events = self.store.safety_recent()
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["scenario"], events[0]["status"], events[0]["http_attempts"]),
+                         ("preview", "cancelled", (0, 0, 0)))

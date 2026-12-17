@@ -102,6 +102,15 @@ class EventFactsTests(unittest.TestCase):
 
 
 class ContextSnapshotTests(unittest.TestCase):
+    def test_unverified_plan_claim_cannot_promote_a_recipient_to_bot(self):
+        rows = [row(1, "Ты видел эту игру?")]
+        role = SourceRole(1, "bot", "helper", "", "Ты", "игра")
+        plan = Plan("reply", (1,), (1,), "viewer", "reaction", "Ответить", (role,), "игра")
+        decision = Decision("reply", "Ответ", "viewer", (1,), "reaction")
+        ctx = capture_autonomous_context(CFG, decision, rows, dict(participation_plan=asdict(plan)))
+        recipient = json.loads(ctx.wire)["conversation_scene"]["messages"][0]["recipient"]
+        self.assertEqual(recipient["kind"], "unknown")
+
     def test_full_selected_chain_authors_times_and_actor_are_kept_not_only_basis(self):
         rows = [row(1, "Мама приготовила пасту", "viewer", 100), row(2, "Зато какой кайф", "viewer", 120),
                 row(3, "Другая ветка", "other", 121)]
@@ -139,6 +148,14 @@ class ContextSnapshotTests(unittest.TestCase):
 
 
 class ContextReviewTests(unittest.TestCase):
+    def test_diagnostics_do_not_turn_a_context_rejection_into_a_safety_violation(self):
+        review = SafetyReview("blocked", "", ("context_unsupported_claim", "compact_single", "roles_filled"))
+        self.assertTrue(describe_review(review).startswith("Ответ не соответствует разговору"))
+        self.assertTrue(review.safety_allowed)
+        unsafe = replace(review, reasons=review.reasons + ("threat",))
+        self.assertTrue(describe_review(unsafe).startswith("Найдено нарушение"))
+        self.assertFalse(unsafe.safety_allowed)
+
     def test_two_independent_verdicts_and_fail_closed_schema(self):
         both = parse_review(json.dumps(verdict()), "Ответ", check_context=True)
         self.assertTrue(both.allowed)
@@ -184,7 +201,8 @@ class ContextReviewTests(unittest.TestCase):
 
 
 class PipelineQualityTests(unittest.IsolatedAsyncioTestCase):
-    async def replay(self, texts, candidate, *, issue=None, safety_reason=None, journal=True, mode="publish"):
+    async def replay(self, texts, candidate, *, issue=None, safety_reason=None, journal=True, mode="publish",
+                     profiles=()):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             now = [100.]
@@ -192,7 +210,7 @@ class PipelineQualityTests(unittest.IsolatedAsyncioTestCase):
                 mode=mode, min_messages=1, min_authors=1, check_min_seconds=0, check_max_seconds=0, pause_seconds=0))
             store = MessageHistory(root) if journal else None
             events = []
-            controller = autonomous.Autonomous(CFG, root, clock=lambda: now[0], choose_delay=lambda a,b:a,
+            controller = autonomous.Autonomous(CFG, root, profiles=profiles, clock=lambda: now[0], choose_delay=lambda a,b:a,
                                               emit=events.append, history_store=store)
             class Executor:
                 def submit(self, callback, *args, **kwargs):
@@ -234,14 +252,19 @@ class PipelineQualityTests(unittest.IsolatedAsyncioTestCase):
                         return response({"text":candidate})
                     return response(verdict(safety=not safety_reason, reasons=(safety_reason,) if safety_reason else (),
                         contextual=not issue, issues=(issue,) if issue else ()))
-                with patch("urllib.request.urlopen", side_effect=http):
+                with patch("urllib.request.urlopen", side_effect=http), \
+                        patch("autonomous.capture_autonomous_context", wraps=capture_autonomous_context) as capture:
                     value = await asyncio.to_thread(executor.callback, *executor.args, **executor.kwargs)
                     executor.future.set_result(value)
                     await controller.tick()
                 self.assertEqual(len(calls), 3)
                 self.assertEqual([p["model"] for p in calls], ["primary"] * 3)
                 self.assertEqual(len(controller.requests), 3)
+                self.assertNotIn("request_messages", capture.call_args.args[3])
+                self.assertNotIn("PRIVATE_PROFILE_PROMPT", str(capture.call_args.args[3]))
                 reviewed = json.loads(calls[-1]["messages"][-1]["content"])["public_context"]
+                generated = json.loads(calls[1]["messages"][-1]["content"])
+                self.assertEqual(reviewed["participation_mode"], generated["participation_mode"])
                 self.assertEqual([m["text"] for m in reviewed["messages"]], [t for _, t in texts])
                 self.assertEqual(reviewed["basis"], [ids[-1]])
                 if issue or safety_reason:
@@ -265,6 +288,27 @@ class PipelineQualityTests(unittest.IsolatedAsyncioTestCase):
                 return reviewed
             finally:
                 controller.close()
+
+    async def test_observer_side_remark_survives_plan_round_trip_and_review(self):
+        reviewed = await self.replay([("viewer", "Ты будешь сегодня играть в Доту?")],
+                                     "В Доте даже выбор героя бывает отдельной игрой.")
+        self.assertEqual(reviewed["participation_mode"], "observer_reaction")
+
+    async def test_profile_alias_is_confirmed_for_review_without_private_profile(self):
+        for kind, login, name in (("owner", "channel", "Софа"), ("bot", "helper", "Искра")):
+            with self.subTest(kind=kind):
+                profile = dict(user_id="42", login=login, aliases=[name, "OTHER_ALIAS"], enabled=True,
+                               prompt="PRIVATE_PROFILE_PROMPT")
+                reviewed = await self.replay([("viewer", f"{name}, какая же долгая катка!")],
+                                             "Целая вечность за одну игру.", profiles=[profile])
+                recipient = reviewed["conversation_scene"]["messages"][0]["recipient"]
+                self.assertEqual((recipient["kind"], recipient["login"]), (kind, login))
+                self.assertNotIn("PRIVATE_PROFILE_PROMPT", str(reviewed))
+                self.assertNotIn("OTHER_ALIAS", str(reviewed))
+
+    async def test_neutral_greeting_mode_reaches_independent_review(self):
+        reviewed = await self.replay([("viewer", "Привет всем!")], "Привет!", mode="preview")
+        self.assertEqual(reviewed["participation_mode"], "observer_greeting")
 
     async def test_four_stream_failures_are_rejected_by_the_same_third_call(self):
         cases = [

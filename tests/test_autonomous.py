@@ -141,7 +141,7 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
         captured = []
         def request(req, timeout):
             captured.append(json.loads(req.data))
-            return response(asdict(Plan("reply", (3,), (3,), reason="reaction", intent="Поздоровайся"))
+            return response(asdict(Plan("reply", (3,), (3,), target="viewer2", reason="reaction", intent="Поздоровайся"))
                             if len(captured) == 1 else {"text": "Привет!"})
         func, *args = self.executor.calls[0]
         with patch.object(auto.urllib.request, "urlopen", side_effect=request):

@@ -3,7 +3,7 @@
 from dataclasses import asdict
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from autonomous import AutoSettings
 from ai_client import RequestTrace
@@ -63,6 +63,40 @@ class EconomyTests(unittest.TestCase):
         role = payload['participation_plan']['source_roles'][0]
         self.assertEqual((role['kind'], role['login']), ('bot', 'helper'))
         self.assertEqual(payload['participation_mode'], 'direct_reply')
+
+    def test_control_characters_in_topic_or_subject_stop_after_selector(self):
+        for control in ('\n', '\x7f', '\x85', '\x9f'):
+            value = f'Дота{control}Матч'
+            compact = dict(version=2, action='reply', basis=[1], target='viewer',
+                           reason='reaction', intent='Поддержать', topic=value)
+            for plan in (compact, dict(compact, topic='Дота', conversation=[1], stance='observer', links=[],
+                                       source_roles=[dict(id=1, subject=value)])):
+                with self.subTest(plan=plan), patch('participation.request_completion', return_value=json.dumps(plan)) as api:
+                    with self.assertRaisesRegex(part.ParticipationError, 'autonomous_selection_schema_'):
+                        part.request_decision(self.cfg, [row(1, 'Наконец победили в Доте')], AutoSettings())
+                    self.assertEqual(api.call_count, 1)
+
+    def test_incompatible_local_rewrite_cannot_spend_generator_request(self):
+        changed = part.Plan('reply', (1,), (1,), 'viewer', 'reaction', 'x' * 241)
+        generation_gate = Mock()
+        compact = dict(version=2, action='reply', basis=[1], target='viewer',
+                       reason='reaction', intent='Поддержать', topic='Дота')
+        with patch('participation.reconcile_plan', return_value=changed), \
+                patch('participation.request_completion', return_value=json.dumps(compact)) as api:
+            with self.assertRaisesRegex(part.ParticipationError, 'autonomous_selection_schema_'):
+                part.request_decision(self.cfg, [row(1, 'Наконец победили в Доте')], AutoSettings(),
+                                      before_generation=generation_gate)
+            self.assertEqual(api.call_count, 1)
+            generation_gate.assert_not_called()
+
+    def test_known_viewer_is_not_described_as_the_streamer(self):
+        plan = dict(version=2, action='reply', basis=[1], target='viewer',
+                    reason='reaction', intent='Ответить за него', topic='Дота')
+        _, api = self.run_plan([row(1, '@friend ты будешь играть в Доту?')], plan)
+        rewritten = json.loads(api.call_args_list[1].args[2][-1]['content'])['participation_plan']
+        self.assertNotIn('стример', rewritten['intent'])
+        self.assertLess(len(rewritten['intent']), 200)
+        self.assertEqual(part.parse_plan(json.dumps(rewritten)).source_roles[0].kind, 'viewer')
 
     def test_generic_smalltalk_gets_observer_mode(self):
         trace = RequestTrace()

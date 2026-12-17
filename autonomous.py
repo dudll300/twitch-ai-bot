@@ -283,6 +283,16 @@ class Pending:
     request_trace: object = field(default_factory=RequestTrace)
     mode: str = ''
     base_delay: float | None = None
+    reply_sources: tuple = ()
+
+
+def _reply_sources(replies, channel):
+    """Keep moderation identities independent of deque eviction and worker data."""
+    for reply in replies:
+        yield dict(channel=channel, author=reply.get("target", ""), user_id=reply.get("user_id", ""))
+        for source in reply.get("source_rows", ()):
+            yield dict(channel=channel, message_id=source.get("message_id", ""),
+                       user_id=source.get("user_id", ""), author=source.get("author", ""))
 
 
 @dataclass
@@ -326,6 +336,7 @@ class Autonomous:
         self.last_checked = 0
         self.next_check = 0
         self.schema_errors = 0
+        self.previous_ttl_timeout = False
         self.quota_skips = 0
         self.quota_checked = 0
         self.consecutive_silents = 0
@@ -417,6 +428,7 @@ class Autonomous:
     def interrupt(self):
         with self._state_lock:
             self.generation += 1
+            self.previous_ttl_timeout = False
             for pending in (self.preparing, self.pending, self.reviewing):
                 if pending is not None and pending.cancel is not None:
                     pending.cancel.set()
@@ -455,12 +467,16 @@ class Autonomous:
                 removed = self.buffer.moderate(event, self.clock())
                 self.output_fragments.clear(event.user_id or None)
                 active = self.preparing or self.pending or self.reviewing
-                affected = active is not None and any(event.affects(row) for row in active.messages)
+                affected = active is not None and (
+                    any(event.affects(row) for row in active.messages)
+                    or any(row["channel"] == self.cfg["TWITCH_CHANNEL"].casefold() and event.affects(row)
+                           for row in active.reply_sources))
                 if affected or event.kind in ("all", "uncertain"):
                     if active is not None and active.cancel is not None:
                         active.cancel.set()
                     self.moderation_generation = active.generation if active is not None else self.generation
                     self.generation += 1
+                    self.previous_ttl_timeout = False
                 removed_sequences = {row["sequence"] for row in removed}
                 self.recent_replies = deque((row for row in self.recent_replies
                     if not removed_sequences.intersection(row.get("basis", ()))
@@ -642,7 +658,9 @@ class Autonomous:
                     raise RequestCancelled(code='quota_storage_error') from None
                 self.requests = previous
                 raise RequestCancelled(code=code)
-            return min(20, remaining)
+            # The transport applies its own timeout cap. Preserve the full TTL
+            # for distinguishing a short deadline from an upstream timeout.
+            return remaining
 
     def before_generation(self, plan, messages, new_ids, generation, cancel, window, request_trace=None):
         with self._state_lock:
@@ -698,9 +716,11 @@ class Autonomous:
                 fields["reason"] = reason
             await asyncio.to_thread(self.history_store.update, record_id, detail_status, **fields)
             review = pending.review_ref[0] if pending.review_ref else None
-            if reason in ("moderation_cancelled", "policy_changed") and (review is None or reason not in review.reasons):
-                review = replace(review or SafetyReview("cancelled", ""), status="cancelled", text="",
-                                 reasons=(reason,), stage="publication")
+            if review is not None and (
+                    (status in ("skipped", "cancelled") and review.allowed)
+                    or (reason in ("moderation_cancelled", "policy_changed") and reason not in review.reasons)):
+                review = replace(review, status="cancelled", text="",
+                                 reasons=(reason or "cancelled",), stage="publication")
             if review is None:
                 review = SafetyReview('local_allowed' if status in {'silent', 'sent', 'preview'} else
                                       'error' if status in {'error', 'send_error'} else 'cancelled', '',
@@ -736,7 +756,8 @@ class Autonomous:
             with policy_scope(self.safety_store, pending.policy):
                 def current():
                     self.refresh()
-                    return (self.safety_store.is_current(current_policy()) and pending.generation == self.generation and self.eligible(new_context=False)
+                    return (self.safety_store.is_current(current_policy()) and pending.generation == self.generation
+                            and (pending.cancel is None or not pending.cancel.is_set()) and self.eligible(new_context=False)
                             and (pending.local_snapshot is None or self.local_manager.is_current(pending.local_snapshot))
                             and (pending.window is None or pending.window.remaining(self.clock(), self.monotonic_clock()) > 0)
                             and self.clock() - pending.started_at <= self.settings.reply_ttl_seconds)
@@ -766,10 +787,11 @@ class Autonomous:
                 schema_error = isinstance(completion_error, ParticipationError) and (
                     completion_error.code.startswith('autonomous_selection_schema') or
                     completion_error.code in {'autonomous_selection_json', 'autonomous_selection_roles'})
-                if schema_error and pending.generation == self.generation:
-                    self.schema_errors += 1
-                elif pending.request_trace.attempts['selector'] or pending.request_trace.selector_silent:
-                    self.schema_errors = 0
+                if pending.generation == self.generation:
+                    if schema_error:
+                        self.schema_errors += 1
+                    elif pending.request_trace.attempts['selector'] or pending.request_trace.selector_silent:
+                        self.schema_errors = 0
                 if completion_error is None and not current():
                     await self.finish_history(pending, "skipped", reason=cancellation_reason('cancelled'))
                     self.event("error" if self.quota_error else "skipped", reason=(
@@ -814,8 +836,12 @@ class Autonomous:
                             if self.output_fragments.check(decision.text, target_id, "public-replies"):
                                 raise SafetyBlocked(SafetyReview("blocked", "", ("privacy_blocked",)))
                             try:
-                                scene = capture_autonomous_context(self.cfg, decision, pending.messages,
-                                    pending.history_ref[1] if pending.history_ref else None)
+                                # Journal prompts, viewer notes and recent replies are not review inputs.
+                                generated = pending.history_ref[1] if pending.history_ref else None
+                                evidence = {key: generated[key] for key in (
+                                    "conversation", "participation_plan", "confirmed_recipients", "participation_mode")
+                                    if isinstance(generated, dict) and key in generated}
+                                scene = capture_autonomous_context(self.cfg, decision, pending.messages, evidence)
                             except (PrivacyViolation, PrivacyAnalysisLimit, PrivacyCheckError):
                                 raise
                             except (ValueError, TypeError, KeyError, OverflowError):
@@ -851,19 +877,17 @@ class Autonomous:
                             await self.finish_history(pending, "skipped", decision=decision, reason="Повтор недавней реплики или вопроса.")
                             self.event("skipped", reason="Повтор недавней реплики или вопроса.")
                         elif self.settings.mode == "preview":
-                            await self.finish_history(pending, "preview", decision=decision)
-                            if not valid():
-                                reason = cancellation_reason('Повод устарел.')
-                                await self.finish_history(pending, "skipped", reason=reason)
-                                self.event("skipped", reason=reason)
-                            else:
-                                with publication_guard(text, approval, limit=min(self.settings.max_chars, 450), target=decision.target):
-                                    self.reserve(text, decision.basis, before_commit=validate_reservation)
+                            # No await between the final reservation and display.
+                            # SQLite records the outcome once, after this boundary.
+                            with self._state_lock, publication_guard(text, approval,
+                                    limit=min(self.settings.max_chars, 450), target=decision.target):
+                                self.reserve(text, decision.basis, before_commit=validate_reservation)
                                 self.consecutive_silents = 0
                                 self.event("preview", text, decision.reason,
                                            reason=("Творческая карточка в предпросмотре: " + redact_secret(
                                                creative_card_id, self.cfg.get("AI_API_KEY", ""))) if creative_card_id else "",
                                            target=decision.target, basis=decision.basis)
+                            await self.finish_history(pending, "preview", decision=decision)
                         else:
                             kwargs = {"local_bundle": local_bundle, "creative_card_id": creative_card_id} if creative_card_id is not None else {}
                             kwargs["approval"] = approval
@@ -900,7 +924,11 @@ class Autonomous:
                     except RequestCancelled as exc:
                         status = 'error' if exc.code == 'quota_storage_error' else 'cancelled'
                         if pending.review_ref is not None:
-                            pending.review_ref[0] = SafetyReview(status, '', (exc.code,), stage=pending.request_trace.stage)
+                            previous_review = pending.review_ref[0]
+                            pending.review_ref[0] = (
+                                replace(previous_review, status=status, text='', reasons=(exc.code,), stage='publication')
+                                if previous_review is not None else
+                                SafetyReview(status, '', (exc.code,), stage=pending.request_trace.stage))
                         await self.finish_history(pending, status, reason=exc.code)
                         self.event('error' if status == 'error' else 'skipped', reason=(
                             'Не удалось сохранить счётчик AI-запросов. Самостоятельные запросы остановлены.'
@@ -912,12 +940,20 @@ class Autonomous:
                         await self.finish_history(pending, "send_error" if code == "autonomous_send" else "error", reason=code)
                         # Raw rejected provider payloads and credentials are never retained.
                         self.event("error", reason=code)
-                        if not schema_error or self.schema_errors >= 3:
-                            cooldown = True
-                            self.next_check = self.clock() + max(120, self.settings.check_max_seconds)
-                            self.schema_errors = 0
-            if not cooldown and pending.generation == self.generation:
-                self.schedule(pending.base_delay, pending.started_at)
+                        cooldown = not schema_error or self.schema_errors >= 3
+            with self._state_lock:
+                if pending.generation == self.generation:
+                    diagnostics = pending.request_trace.diagnostics
+                    if "timeout_ttl_budget" in diagnostics:
+                        cooldown = self.previous_ttl_timeout
+                    elif "timeout_upstream" in diagnostics or "timeout_http" in diagnostics:
+                        cooldown = True
+                    self.previous_ttl_timeout = "timeout_ttl_budget" in diagnostics and not cooldown
+                    if cooldown:
+                        self.next_check = self.clock() + max(120, self.settings.check_max_seconds)
+                        self.schema_errors = 0
+                    else:
+                        self.schedule(pending.base_delay, pending.started_at)
             self.reviewing = None
         if self.preparing is not None or self.pending is not None or self.reviewing is not None or self.clock() < self.next_check:
             return
@@ -978,10 +1014,12 @@ class Autonomous:
             self.before_generation(plan, rows, new_ids, generation, cancel, window, request_trace)
             selected_plan = plan
 
+        recent_replies = tuple(dict(row) for row in self.recent_replies
+                               if now - row["time"] < 3600 and row.get("channel", request_channel).casefold() == request_channel)
         kwargs = {"profiles": deepcopy(self.profiles), "memory_data": deepcopy(self.memory_data), "new_ids": new_ids,
                   "request_trace": request_trace,
                   "consumed_ids": tuple(self.consumed_ids),
-                  "recent_replies": tuple(dict(row) for row in self.recent_replies if now - row["time"] < 3600),
+                  "recent_replies": recent_replies,
                   "greeting_ready": self.greeting_ready(request_channel),
                   "before_request": lambda: self.before_request(generation, cancel, window, local_snapshot,
                                                                  request_trace, request_channel,
@@ -991,7 +1029,8 @@ class Autonomous:
             kwargs.update(local_manager=self.local_manager, local_snapshot=local_snapshot)
         history_ref = [None, None]
         pending = Pending(None, generation, rows, new_ids, now, cancel, window, local_snapshot,
-                          history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode, base_delay)
+                          history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode,
+                          base_delay, reply_sources=tuple(_reply_sources(recent_replies, request_channel)))
         if self.history_store is not None:
             mode = self.settings.mode
             request_cfg = dict(self.cfg)
@@ -1002,8 +1041,8 @@ class Autonomous:
             finally:
                 self.preparing = None
             if generation != self.generation or not self.connected:
-                await asyncio.to_thread(self.history_store.update, history_ref[0], "cancelled",
-                    reason='moderation_cancelled' if generation == self.moderation_generation else 'Повод отменён до обращения к AI.')
+                await self.finish_history(pending, "cancelled",
+                    reason='moderation_cancelled' if generation == self.moderation_generation else 'cancelled')
                 return
         def generated(decision, context):
             # The review snapshot is independent of SQLite journaling. It stays

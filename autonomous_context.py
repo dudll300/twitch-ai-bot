@@ -1,5 +1,5 @@
 """Bounded immutable public evidence for the existing autonomous review call."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import math
@@ -76,11 +76,28 @@ def capture_autonomous_context(cfg, decision, messages, generated=None):
                 or plan.target != decision.target or plan.action != "reply"):
             raise ValueError("autonomous_review_context")
         roles = grounded_roles(plan, selected, identities)
+        # Profile aliases are resolved locally against the original snapshot.
+        # Only the confirmed kind and the corresponding public account cross
+        # this boundary. A selector claim alone cannot authenticate a recipient.
+        confirmed = generated.get("confirmed_recipients", {})
+        if not isinstance(confirmed, dict):
+            raise ValueError("autonomous_review_context")
+        accounts = {"owner": cfg.get("TWITCH_CHANNEL", "").casefold(),
+                    "bot": cfg.get("TWITCH_BOT_NAME", "").casefold()}
+        verified = {role.id: role for role in plan.source_roles
+                    if role.kind in accounts and role.login and role.login == accounts[role.kind]
+                    and confirmed.get(str(role.id)) == role.kind}
+        roles = tuple(replace(role, kind=verified[role.id].kind, login=verified[role.id].login,
+                              user_id=verified[role.id].user_id) if role.id in verified else role for role in roles)
         links = plan.links
     scene = build_scene(selected, roles, links)
+    mode = generated.get("participation_mode", "observer_reaction")
+    if mode not in ("observer_greeting", "observer_reaction", "direct_reply"):
+        raise ValueError("autonomous_review_context")
     wire = application_json(dict(bot_login=clean(cfg.get("TWITCH_BOT_NAME", ""), 25),
         owner_login=clean(cfg.get("TWITCH_CHANNEL", ""), 25),
-        basis=list(decision.basis), purpose=decision.reason, messages=public, conversation_scene=scene))
+        basis=list(decision.basis), purpose=decision.reason, participation_mode=mode,
+        messages=public, conversation_scene=scene))
     if len(wire) > CONTEXT_LIMIT:
         # Never cut an attributed JSON scene in the middle or approve a fragment.
         raise ValueError("autonomous_review_context")

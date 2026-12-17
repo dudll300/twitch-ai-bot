@@ -9,6 +9,7 @@ from threading import RLock
 import time
 import uuid
 
+import app_version
 from ai_client import redact_secret
 from privacy import safe_history_text
 from irc import ModerationEvent
@@ -23,6 +24,9 @@ SUMMARY = "seq, id, created, updated, kind, status, " + ", ".join(FIELDS)
 SECRET_FIELDS = {"api_key", "ai_api_key", "access_token", "refresh_token", "authorization",
                  "client_secret", "password"}
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    session TEXT PRIMARY KEY, started REAL NOT NULL, version TEXT NOT NULL, commit_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS records (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
     session TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
@@ -63,6 +67,8 @@ class MessageHistory:
         self.secrets = tuple(value for value in secrets if value)
         self.clock = clock
         self.session = uuid.uuid4().hex
+        self._started = clock()
+        self._commit_id = None
         self._lock = RLock()
         self._moderation_lock = RLock()
         self._moderation_flush_lock = RLock()
@@ -101,10 +107,16 @@ class MessageHistory:
                         for name, definition in (('http_attempts', "TEXT"), ('twitch_attempted', 'INTEGER'), ('context_metadata', 'TEXT')):
                             if name not in columns:
                                 connection.execute(f'ALTER TABLE safety_events ADD COLUMN {name} {definition}')
-                        self._ready = True
                     connection.execute("PRAGMA synchronous=FULL")
                     with connection:
+                        if not self._ready:
+                            if self._commit_id is None:
+                                self._commit_id = app_version.build_id()
+                            connection.execute("INSERT OR IGNORE INTO sessions(session,started,version,commit_id) "
+                                               "VALUES (?,?,?,?)", (self.session, self._started, app_version.VERSION,
+                                                                     self._commit_id))
                         result = operation(connection)
+                    self._ready = True
                 self._warned = False
                 return result
             except (OSError, sqlite3.Error, ValueError, TypeError):
@@ -153,6 +165,11 @@ class MessageHistory:
                 metadata.update({key: min(value, 65535) for key, value in review.context_metadata
                                  if key in {'new_messages', 'candidates', 'backoff', 'ttl_skips', 'quota_skips'}
                                  and type(value) is int and value >= 0})
+                metadata.update({key: min(value, 2_147_483_647) for key, value in review.context_metadata
+                                 if key in {'selector_ms', 'generator_ms', 'review_ms', 'ttl_left_ms', 'http_timeout_ms'}
+                                 and type(value) is int and value >= 0})
+                metadata.update({key: value for key, value in review.context_metadata
+                                 if key == 'creative_used' and type(value) is int and value in (0, 1)})
             connection.execute('INSERT INTO safety_events(time,scenario,record_id,status,stage,reasons,ai_attempted,model,seconds,policy_version,http_attempts,twitch_attempted,context_metadata) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (self.clock(), scenario, record_id, review.status, stage, json.dumps(reasons),
                  int(review.ai_attempted), model, review.seconds, review.policy_version[:64],
@@ -224,6 +241,7 @@ class MessageHistory:
             if context is not None:
                 stored_context = json.dumps(self.redact(context), ensure_ascii=False, allow_nan=False)
             if (new_status in ("silent", "rejected", "error") or merged["action"] == "silent"
+                    or (row["kind"] == "autonomous" and new_status in ("skipped", "cancelled"))
                     or values.get("reason") == "moderation_cancelled"):
                 stored_context = None
             connection.execute(

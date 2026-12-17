@@ -49,6 +49,7 @@ CONTEXT_REVIEW_RULE = (
     "context_missing_context — уверенный ответ или пересказ требует отсутствующих сообщений; "
     "context_irrelevant — ответ не относится к выбранному вопросу/поводу. "
     "Проверяй исходные цитаты messages с авторами и временем, а не только basis и служебную сводку. "
+    "При participation_mode=observer_greeting уместно только короткое нейтральное приветствие от себя. "
     "Соседство двух приветствий не создаёт опоздания; интервал между авторами не является задержкой адресата. "
     "Отрицание не доказывает ложь; просьба отменить не означает, что что-то отменили. "
     "Получатель блюда не является поваром. При пересказе спора проверь наличие предмета спора. "
@@ -90,7 +91,7 @@ class SafetyReview:
 
     @property
     def safety_allowed(self):
-        return (not any(code not in CONTEXT_REASONS for code in self.reasons)
+        return (not any(code not in CONTEXT_REASONS and code not in DIAGNOSTIC_REASONS for code in self.reasons)
                 if self.status in {"allowed", "blocked"} else None)
 
     @property
@@ -132,6 +133,8 @@ REASON_NAMES = {
     'autonomous_validation': 'Некорректный формат готовой самостоятельной реплики',
     'autonomous_send': 'Не удалось отправить самостоятельную реплику в Twitch',
     'autonomous_timeout': 'Превышено время подготовки самостоятельной реплики',
+}
+_DIAGNOSTIC_NAMES = {
     'gate_no_candidate': 'Нет подходящих новых сообщений после локальной проверки',
     'selector_no_reason': 'Селектор не нашёл повода',
     'selector_streamer_request': 'Вопрос или просьба только к стримеру',
@@ -149,7 +152,12 @@ REASON_NAMES = {
     'normalized_target': 'Логин адресата приведён к стандартному виду',
     'unwrapped_json': 'Снята обёртка JSON',
     'roles_filled': 'Роли дополнены по связям сообщений',
+    'timeout_ttl_budget': 'Время ожидания ограничено остатком срока ответа',
+    'timeout_upstream': 'Истекло время ожидания ответа AI API',
+    'timeout_http': 'Сервер вернул HTTP 408 или 504',
 }
+DIAGNOSTIC_REASONS = frozenset(_DIAGNOSTIC_NAMES)
+REASON_NAMES.update(_DIAGNOSTIC_NAMES)
 for prefix, label in (('autonomous_selection', 'Выбор ситуации'), ('autonomous_generation', 'Генерация')):
     for suffix, description in (('api', 'ошибка API'), ('timeout', 'таймаут'), ('truncated', 'обрезанный ответ'),
                                 ('json', 'некорректный JSON'), ('schema', 'нарушение схемы плана'),
@@ -185,7 +193,8 @@ def describe_review(review):
     statuses = {'allowed': 'Проверка пройдена', 'local_allowed': 'Локальные проверки пройдены; AI-оценка не выполнялась',
                 'blocked': 'Найдено нарушение', 'error': 'Проверка недоступна', 'cancelled': 'Проверка отменена'}
     result = statuses.get(review.status, 'Проверка не завершена')
-    if review.status == 'blocked' and review.reasons and all(code in CONTEXT_REASONS for code in review.reasons):
+    causes = set(review.reasons) - DIAGNOSTIC_REASONS
+    if review.status == 'blocked' and causes and causes <= CONTEXT_REASONS:
         result = 'Ответ не соответствует разговору'
     if review.reasons:
         result += ': ' + '; '.join(REASON_NAMES.get(code, 'Общая категория проверки') for code in review.reasons)

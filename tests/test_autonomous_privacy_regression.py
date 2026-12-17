@@ -254,6 +254,15 @@ class ControllerPrivacyRegression(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event['http_attempts'], (1, 1, 1))
         self.assertTrue(event['ai_attempted'])  # Only the publication reviewer.
         self.assertTrue(event['twitch_attempted'])
+        metadata = event['context_metadata']
+        for key in ('selector_ms', 'generator_ms', 'review_ms', 'ttl_left_ms', 'http_timeout_ms', 'creative_used'):
+            self.assertIs(type(metadata[key]), int)
+            self.assertGreaterEqual(metadata[key], 0)
+        self.assertEqual(metadata['creative_used'], 0)
+        self.assertEqual(metadata['http_timeout_ms'], 8000)
+        self.assertEqual(metadata['ttl_left_ms'], (self.settings.reply_ttl_seconds - 5) * 1000)
+        for value in (rows()[-1]['text'], CFG['AI_API_KEY'], CFG['AI_PROMPT'], 'Подожду такого же дропа'):
+            self.assertNotIn(value, str(event))
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(record['viewer_id'], rows()[-1]['user_id'])
         self.assertEqual(self.controller.recent_replies[-1]['user_id'], rows()[-1]['user_id'])
@@ -305,6 +314,16 @@ class ControllerPrivacyRegression(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event['ai_attempted'])
         self.assertFalse(self.sent)
         self.assertNotIn('private response', json.dumps(self.history.detail(record['id'])))
+
+    async def test_http_timeout_has_safe_detail_and_keeps_external_code(self):
+        failure = urllib.error.HTTPError(CFG['AI_CHAT_URL'], 504, 'private response', {}, io.BytesIO(b'private response'))
+        with closing(failure):
+            http, pending, record, event = await self.execute(outputs=[failure])
+        self.assertEqual(record['reason'], 'autonomous_selection_timeout')
+        self.assertIn('timeout_http', event['reasons'])
+        self.assertEqual(event['context_metadata']['http_timeout_ms'], 20000)
+        self.assertEqual(self.controller.next_check, self.now + 120)
+        self.assertNotIn('private response', str(event))
 
     async def test_analysis_limit_is_error_not_private_data(self):
         http, pending, record, event = await self.execute(cfg=dict(AI_PROMPT='['*20 + '0' + ']'*20))

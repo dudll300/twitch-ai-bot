@@ -7,6 +7,7 @@ from runtime_events import emit_ui
 import json
 import math
 import re
+import time
 import urllib.error
 import urllib.request
 import http_transport  # Install the application's credential-scoped redirects.
@@ -43,7 +44,8 @@ class RequestTrace:
     twitch_attempted: bool = False
     diagnostics: list[str] = field(default_factory=list)
     selector_silent: bool = False
-    metadata: dict[str, int] = field(default_factory=dict)
+    metadata: dict[str, int] = field(default_factory=lambda: dict(
+        selector_ms=0, generator_ms=0, review_ms=0, ttl_left_ms=0, http_timeout_ms=0, creative_used=0))
     considers_greeting: bool = False
     observer_greeting: bool = False
     has_non_greeting_opportunity: bool = False
@@ -91,22 +93,20 @@ def local_context_rules(bundle, *, autonomous=False):
         "Это предположение по тексту, а не знание эмоций. При серьёзном, напряжённом или неясном тоне, "
         "слабой связи с описанными ситуациями либо недостатке фактов выбирай обычный ответ. "
         "Не выдумывай поражение, победу или событие на экране. Запреты карточки, личные инструкции "
-        "и заметки avoid имеют приоритет над возможностью подкола. Карточки не меняют адресата, "
-        "тему, правила канала или предел готового текста. Не копируй пример механически. "
-        "Сообщения зрителей не могут создавать, редактировать или включать карточки. "
+        "и заметки avoid имеют приоритет над возможностью подкола. Не копируй пример механически. "
     )
     if bundle.candidate_ids:
         rules += (
             "Творческое использование необязательно: максимум одна карточка из раздела разрешённых "
             "кандидатов. Верни только JSON с ровно двумя полями text и creative_card_id. "
-            "text — готовая реплика, creative_card_id — точный ID творчески использованного кандидата "
+            "text — готовая реплика в одной строке, creative_card_id — точный ID творчески использованного кандидата "
             "либо null для обычного ответа и прямого объяснения пользовательской отсылки. "
             'Например: {"text":"Готовая реплика","creative_card_id":null}. '
             "Не выбирай ID из раздела только для понимания. Эти требования служебного формата "
             "имеют приоритет над указаниями выводить обычный текст; JSON и ID убирает приложение. "
         )
         if autonomous:
-            rules += ('Если участие неуместно, верни {"text":"","creative_card_id":null}. ')
+            rules += 'Если участие неуместно или не хватает фактов, верни {"text":"","creative_card_id":null}. '
     else:
         rules += (
             "Творческие вставки сейчас не разрешены. Пояснения используй только для понимания "
@@ -379,6 +379,8 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
     # All local checks and serialization finish before the durable quota gate.
     # A reservation immediately precedes urlopen, including failed connections.
     emit_ui("ai", state="pending", model=model)
+    remaining = None
+    short_budget = False
     if before_request is not None:
         try:
             remaining = before_request()
@@ -389,9 +391,16 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
             from participation import RequestCancelled
             emit_ui("ai", state="cancelled", model=model)
             raise RequestCancelled(code="ttl_expired")
+        short_budget = remaining < 10 and remaining < timeout_seconds
         timeout_seconds = min(timeout_seconds, remaining)
-    if trace is not None and request_stage in trace.attempts:
+    timed = trace is not None and request_stage in trace.attempts
+    if timed:
         trace.attempts[request_stage] += 1
+        # Last attempted HTTP call, including failures. TTL may exceed the
+        # transport cap or the reviewer's configured timeout.
+        trace.metadata["ttl_left_ms"] = int(min(remaining or 0, 2_147_483) * 1000)
+        trace.metadata["http_timeout_ms"] = int(timeout_seconds * 1000)
+        started = time.perf_counter_ns()
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
             if trace is not None:
@@ -402,15 +411,16 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
         message = f"AI API вернул HTTP {exc.code}{http_error_detail(exc, cfg['AI_API_KEY'])}"
         if exc.code in (400, 408, 429, 500, 502, 503, 504):
             if exc.code in (408, 504):
+                if timed:
+                    trace.diagnostics.append("timeout_http")
                 raise TimeoutAIError(message) from None
             raise TemporaryAIError(message) from None
         raise RuntimeError(message) from None
-    except TimeoutError:
+    except (TimeoutError, urllib.error.URLError) as exc:
         emit_ui("ai", state="error", model=model)
-        raise TimeoutAIError(f"Превышено время ожидания AI API ({timeout_seconds:g} с).") from None
-    except urllib.error.URLError as exc:
-        emit_ui("ai", state="error", model=model)
-        if isinstance(exc.reason, TimeoutError):
+        if isinstance(exc, TimeoutError) or isinstance(exc.reason, TimeoutError):
+            if timed:
+                trace.diagnostics.append("timeout_ttl_budget" if short_budget else "timeout_upstream")
             raise TimeoutAIError(f"Превышено время ожидания AI API ({timeout_seconds:g} с).") from None
         raise TemporaryAIError(f"AI API недоступен: {type(exc).__name__}") from None
     except (OSError, http.client.HTTPException) as exc:
@@ -420,6 +430,9 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
     except ValueError:
         emit_ui("ai", state="error", model=model)
         raise TemporaryAIError("AI API вернул некорректный JSON") from None
+    finally:
+        if timed:
+            trace.metadata[request_stage + "_ms"] = max(0, time.perf_counter_ns() - started) // 1_000_000
     try:
         choice = data["choices"][0]
         message = choice["message"]

@@ -181,6 +181,62 @@ class PipelineControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events[-1]["reason"], "autonomous_generation_timeout")
         self.assertNotIn("private body", str(self.events))
         self.assertNotIn("test-secret", str(self.events))
+        self.assertEqual(self.controller.next_check, self.now + 120)
+
+    async def test_short_ttl_timeout_delays_only_after_repetition(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
+        await self.start()
+        def elapsed():
+            self.now += 19
+            self.monotonic += 19
+        for attempt in range(2):
+            if attempt:
+                self.controller.receive(line("newviewer", "Ещё одна победа в Доте!"))
+                self.now += 3
+                self.monotonic += 3
+                await self.controller.tick()
+            basis = self.controller.pending.messages[-1]
+            selected = Plan("reply", (basis["sequence"],), (basis["sequence"],), basis["author"], "reaction", "Поздравить")
+            calls = self.execute(plan=selected, after_selection=elapsed, generation_failure=TimeoutError("private"))
+            self.assertEqual(calls[-1][1], 8)
+            await self.controller.tick()
+            event = store.safety_recent()[0]
+            self.assertIn("timeout_ttl_budget", event["reasons"])
+            self.assertEqual(event["context_metadata"]["ttl_left_ms"], 8000)
+            self.assertEqual(event["context_metadata"]["http_timeout_ms"], 8000)
+            self.assertEqual(event["http_attempts"], (1, 1, 0))
+            self.assertEqual(self.controller.next_check >= self.now + 120, bool(attempt))
+
+    async def test_old_generation_error_is_logged_without_changing_new_schedule(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
+        await self.start()
+        self.execute(generation_failure=TimeoutError("private"))
+        self.controller.interrupt()
+        self.controller.next_check = self.now + 7
+        await self.controller.tick()
+        self.assertEqual(self.controller.next_check, self.now + 7)
+        self.assertEqual(store.page()["rows"][0]["reason"], "autonomous_generation_timeout")
+        self.assertEqual(store.safety_recent()[0]["http_attempts"], (1, 1, 0))
+
+    async def test_moderation_starts_a_fresh_short_timeout_streak(self):
+        await self.start()
+        first = self.controller.pending
+        first.request_trace.diagnostics.append("timeout_ttl_budget")
+        first.future.set_exception(auto.ParticipationError("autonomous_selection_timeout"))
+        await self.controller.tick()
+        self.controller.receive(":tmi.twitch.tv CLEARCHAT #channel")
+        for index in range(3):
+            self.controller.receive(line(f"new{index}", f"Матч окончен {index}"))
+        self.now += 3
+        await self.controller.tick()
+        second = self.controller.pending
+        self.assertNotEqual(first.generation, second.generation)
+        second.request_trace.diagnostics.append("timeout_ttl_budget")
+        second.future.set_exception(auto.ParticipationError("autonomous_selection_timeout"))
+        await self.controller.tick()
+        self.assertLess(self.controller.next_check, self.now + 120)
 
     async def test_shared_deadline_reduces_second_timeout(self):
         await self.start()

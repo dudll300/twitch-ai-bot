@@ -183,6 +183,16 @@ class SourceRoleTests(unittest.TestCase):
         self.assertEqual(data["selected_conversation"][1]["text"], "Лайф стил нормик")
         self.assertIn("Игровые термины понимай в контексте игры", str(api.call_args_list[0]))
 
+    def test_both_stages_protect_quoted_names_and_third_party_roles(self):
+        _, api, _, _ = self.generate([message(1, "@other как тебе вува?")])
+        selector, generator = (" ".join(item["content"] for item in call.args[2] if item["role"] == "system")
+                               for call in api.call_args_list)
+        for rules in (selector, generator):
+            self.assertIn("исходное написание", rules)
+            self.assertIn("третьем лице", rules)
+        self.assertIn("одна короткая живая мысль", generator)
+        self.assertIn("не давай непрошеных советов", generator)
+
     def test_scene_links_require_concrete_relation_and_one_connected_thought(self):
         rows = [message(1, "Танки впитывают урон"), message(2, "Я проиграл пять матчей")]
         roles = (SourceRole(1, subject="танки"), SourceRole(2, subject="поражения"))
