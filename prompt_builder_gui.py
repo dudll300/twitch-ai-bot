@@ -138,7 +138,6 @@ class PromptBuilder(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(60)
         self._timer.timeout.connect(self._poll)
-        self._timer.start()
         self._update_state()
 
     def set_operation_mode(self, mode):
@@ -146,6 +145,7 @@ class PromptBuilder(QWidget):
         self.improve_card.setVisible(mode == "improve")
 
     def cancel_generation(self):
+        self._timer.stop()
         self._cancel.set()
         self._cancel = Event()
         self._events = Queue()
@@ -223,6 +223,7 @@ class PromptBuilder(QWidget):
         self._update_state()
         self.status.setText("Готовим новый вариант. Пожелания, темы и параметры зафиксированы на момент нажатия.")
         Thread(target=generation_worker, args=(snapshot, self._events, self._cancel), daemon=True).start()
+        self._timer.start()
 
     def _poll(self):
         if self._closed:
@@ -232,6 +233,7 @@ class PromptBuilder(QWidget):
                 auth, prompt, error = self._events.get_nowait()
             except Empty:
                 return
+            self._timer.stop()
             self._busy = False
             try:
                 current = self.get_credentials()
@@ -271,6 +273,7 @@ class PromptBuilder(QWidget):
 
     def shutdown(self):
         self._closed = True
+        self._busy = False
         self._cancel.set()
         self._timer.stop()
         self.model_catalog.shutdown()

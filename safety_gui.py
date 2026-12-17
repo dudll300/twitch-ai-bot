@@ -42,10 +42,11 @@ STAGES.update(selector_request='Запрос селектора', selector_respo
 
 from ui_widgets import StudioButton as QPushButton
 from studio_controls import NumberInput as QSpinBox, StudioTabs as QTabWidget
-from ui_widgets import ResponsiveColumns
+from ui_widgets import ResponsiveColumns, SessionRefresh
 
 class SafetyPage(QWidget):
     changed = Signal()
+    policy_changed = Signal(object)
     test_requested = Signal()
     history_requested = Signal(str)
 
@@ -55,6 +56,7 @@ class SafetyPage(QWidget):
         self.journal = MessageHistory(root)
         self.get_answer_model = get_answer_model
         self._events, self._closed = Queue(), Event()
+        self._cancel = Event()
         self._loading = False
         self._rows = []
         self.applied = self.store.snapshot()
@@ -70,11 +72,12 @@ class SafetyPage(QWidget):
         self.settings_state = plain()
         for item in (self.state, self.last_review, self.settings_state):
             box.addWidget(item)
-        box.addWidget(plain('Ответы на награды проходят только локальные проверки, без дополнительного AI-запроса. Самостоятельные реплики, предпросмотр и тестирование сохраняют AI-оценку: один запрос на готовый кандидат. Наличие ключа не подтверждает доступность модели.'))
+        box.addWidget(plain('Награды — только локальные проверки без AI-запроса. Автономия и тест используют AI-оценку.', 'muted'))
         layout.addWidget(status)
         protection, box = card('Действующие защиты')
         for title, description in PROTECTIONS:
             box.addWidget(Disclosure(title, plain(description)))
+        box.addWidget(plain('Ответы на награды проходят только локальные проверки, без дополнительного AI-запроса. Самостоятельные реплики, предпросмотр и тестирование сохраняют AI-оценку: один запрос на готовый кандидат. Наличие ключа не подтверждает доступность модели.'))
         box.addWidget(plain('Мат и дружеские игровые подколы сами по себе разрешены. Характер общения настраивается в «Поведении». Распознавание ограничено известными шаблонами и оценкой модели; все обходы распознать невозможно.'))
 
         settings, box = card('Ссылки и AI-оценка')
@@ -144,7 +147,7 @@ class SafetyPage(QWidget):
         side = QWidget()
         side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(0, 0, 0, 0)
-        side_layout.setSpacing(20)
+        side_layout.setSpacing(14)
         side_layout.addWidget(status)
         side_layout.addWidget(recent)
         side_layout.addStretch()
@@ -156,16 +159,27 @@ class SafetyPage(QWidget):
             signal.connect(self._changed)
         self.apply_button.clicked.connect(self.apply)
         self.reset_button.clicked.connect(lambda: self._fill(SafetySettings()))
-        self._timer = QTimer(self)
-        self._timer.setInterval(1500)
-        self._timer.timeout.connect(self.refresh)
-        self._timer.start()
+        self.session_refresh = SessionRefresh(self, 1500, self.refresh)
         self._poll = QTimer(self)
         self._poll.setInterval(80)
         self._poll.timeout.connect(self._drain)
-        self._poll.start()
         self._changed()
-        self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._closed.is_set():
+            self.session_refresh.shown()
+
+    def hideEvent(self, event):
+        self.session_refresh.stop()
+        self._cancel_read()
+        super().hideEvent(event)
+
+    def _cancel_read(self):
+        self._cancel.set()
+        self._poll.stop()
+        self._loading = False
+        self._events = Queue()
 
     def _fill(self, settings):
         self.link_mode.setCurrentIndex(self.link_mode.findData(settings.link_mode))
@@ -223,40 +237,57 @@ class SafetyPage(QWidget):
             return False
         self._fill(self.applied.settings)
         self.error.setText('')
+        self.policy_changed.emit(self.applied)
         return True
 
     def refresh(self):
-        if self._closed.is_set() or self._loading:
+        if self._closed.is_set() or self._loading or not self.isVisible():
             return
         self._loading = True
-        journal, output, closed, store = self.journal, self._events, self._closed, self.store
+        self._cancel = Event()
+        cancel, original = self._cancel, self.applied
+        journal, output, store = self.journal, self._events, self.store
         def read():
+            if cancel.is_set():
+                return
             try:
-                result, error = journal.safety_recent(200), ''
+                result = journal.safety_recent(200)
+                if cancel.is_set():
+                    return
+                output.put((result, '', store.snapshot(), original))
             except Exception:
-                result, error = [], 'Не удалось прочитать последние решения. Исходная история сохранена.'
-            if not closed.is_set():
-                output.put((result, error, store.snapshot()))
+                output.put(([], 'Не удалось прочитать последние решения. Исходная история сохранена.', original, original))
         Thread(target=read, daemon=True).start()
+        self._poll.start()
 
     def _drain(self):
         if self._closed.is_set():
             return
         try:
-            rows, error, policy = self._events.get_nowait()
+            rows, error, policy, original = self._events.get_nowait()
         except Empty:
             return
         self._loading = False
-        if policy != self.applied:
+        self._poll.stop()
+        # A local apply can complete while the journal read is in flight.
+        if original == self.applied and policy != self.applied:
             preserve = self.dirty or bool(policy.error)
             self.applied = policy
+            self.policy_changed.emit(policy)
             if not preserve:
                 self._fill(policy.settings)
             else:
                 self._changed()
+        self.recent_status.setText(error or ('Последние 20 решений. Только безопасные метаданные.' if rows else 'Ещё нет решений реальной работы бота.'))
+        last = next((row for row in rows if row['ai_attempted']), None)
+        if last:
+            state = 'успешно' if last['status'] in ('allowed', 'blocked') else 'отменена' if last['status'] == 'cancelled' else 'ошибка'
+            self.last_review.setText('Последний результат AI-оценки: ' + state + ' · ' + last['model'])
+        if self._rows == rows[:20]:
+            return
+        position = self.decisions.verticalScrollBar().value()
         self._rows = rows[:20]
         self.decisions.clear()
-        self.recent_status.setText(error or ('Последние 20 решений. Только безопасные метаданные.' if rows else 'Ещё нет решений реальной работы бота.'))
         for row in self._rows:
             review = SafetyReview(row['status'], '', row['reasons'])
             ai = ('AI-оценка: ' + row['model']) if row['ai_attempted'] else 'AI-оценка не выполнялась'
@@ -269,10 +300,7 @@ class SafetyPage(QWidget):
                 ai += ' · Попытка Twitch: ' + ('нет данных' if row['twitch_attempted'] is None else
                                               'да' if row['twitch_attempted'] else 'нет')
             self.decisions.addItem(datetime.fromtimestamp(row['time']).strftime('%H:%M:%S') + ' · ' + SCENARIOS[row['scenario']] + ' · ' + STAGES.get(row['stage'], 'Проверка') + '\n' + describe_review(review) + '\n' + ai)
-        last = next((row for row in rows if row['ai_attempted']), None)
-        if last:
-            state = 'успешно' if last['status'] in ('allowed', 'blocked') else 'отменена' if last['status'] == 'cancelled' else 'ошибка'
-            self.last_review.setText('Последний результат AI-оценки: ' + state + ' · ' + last['model'])
+        self.decisions.verticalScrollBar().setValue(position)
 
     def open_history(self):
         selected = self.decisions.currentRow()
@@ -281,8 +309,8 @@ class SafetyPage(QWidget):
 
     def shutdown(self):
         self._closed.set()
-        self._timer.stop()
-        self._poll.stop()
+        self.session_refresh.stop()
+        self._cancel_read()
         self.model_catalog.shutdown()
 
 
@@ -328,11 +356,12 @@ class DiagnosticPanel(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(80)
         self._timer.timeout.connect(self._poll)
-        self._timer.start()
         self.invalidate()
 
     def invalidate(self, *_):
+        self._timer.stop()
         self._cancel.set()
+        self._events = Queue()
         self._generation += 1
         self._busy = False
         self.result.setText('Проверка отменена.' if self.cancel_button.isEnabled() else '')
@@ -346,6 +375,7 @@ class DiagnosticPanel(QWidget):
             return
         self.invalidate()
         policy = self.store.snapshot()
+        self.update_policy(policy)
         text, kind, target = self.text.toPlainText(), self.kind.currentData(), self.target.text()
         auth, model = None, self.get_answer_model()
         try:
@@ -378,8 +408,10 @@ class DiagnosticPanel(QWidget):
             if not cancel.is_set():
                 output.put((generation, result))
         Thread(target=work, daemon=True).start()
+        self._timer.start()
 
     def show_result(self, review):
+        self._timer.stop()
         self._busy = False
         self.local_button.setEnabled(True)
         self.ai_button.setEnabled(self.kind.currentData() == 'answer')
@@ -387,28 +419,32 @@ class DiagnosticPanel(QWidget):
         self.result.setText(STAGES.get(review.stage, 'Проверка') + ': ' + describe_review(review) + '\n' +
             ('AI-оценка: ' + review.model + (f' · {review.seconds:.2f} с' if review.seconds is not None else '') if review.ai_attempted else 'AI-запрос не выполнялся') + '\nВерсия политики: ' + review.policy_version[:12])
 
-    def _poll(self):
-        if self._closed:
-            return
-        policy = self.store.snapshot()
+    def update_policy(self, policy):
         setting = policy.settings
         model = setting.review_model if setting.review_model_mode == 'separate' else self.get_answer_model()
         self.policy_label.setText(policy.error or f'Применённая политика: {policy.version[:12]} · ' + ('ссылки запрещены' if setting.link_mode == 'block_all' else 'только указанные домены') + f' · модель оценки: {model} · ожидание: {setting.review_timeout_seconds} с')
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._closed:
+            self.update_policy(self.store.snapshot())
+
+    def _poll(self):
+        if self._closed or not self._busy:
+            return
         while True:
             try:
                 generation, review = self._events.get_nowait()
             except Empty:
                 return
             if generation == self._generation:
+                policy = self.store.snapshot()
+                self.update_policy(policy)
                 if review.policy_version != policy.version:
                     review = SafetyReview('cancelled', '', ('policy_changed',), policy_version=policy.version)
                 self.show_result(review)
-
-    def hideEvent(self, event):
-        self.invalidate()
-        super().hideEvent(event)
+                return
 
     def shutdown(self):
         self._closed = True
         self.invalidate()
-        self._timer.stop()

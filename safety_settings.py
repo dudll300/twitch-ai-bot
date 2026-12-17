@@ -115,6 +115,7 @@ class PolicyStore:
                 emit_ui("settings", section="safety", version=version)
                 return Policy(settings, version)
             except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+                emit_ui("settings", section="safety", version="invalid")
                 return Policy(error="Ошибка загрузки настроек безопасности. Исправьте и примените настройки; публикация остановлена.", version='invalid')
 
     @contextmanager

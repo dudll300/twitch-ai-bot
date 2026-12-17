@@ -41,7 +41,9 @@ class ModelCatalogControl(QWidget):
         self.combo.completer().setFilterMode(Qt.MatchContains)
         self.combo.completer().setCaseSensitivity(Qt.CaseInsensitive)
         self.combo.completer().setCompletionMode(QCompleter.PopupCompletion)
-        self.combo.addItems(AI_FALLBACK_MODELS)
+        self._models = tuple(Model(model) for model in AI_FALLBACK_MODELS)
+        for model in self._models:
+            self.combo.addItem(model.id, model.id)
         self.combo.setCurrentText(selected)
         self.combo.setToolTip("Раскройте список стрелкой справа или введите точный ID модели")
         layout.addWidget(self.combo)
@@ -60,7 +62,6 @@ class ModelCatalogControl(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(60)
         self._timer.timeout.connect(self._poll)
-        self._timer.start()
 
     def _button_state(self):
         self.refresh_button.setEnabled(self._editable and not self._busy and not self._closed)
@@ -68,6 +69,7 @@ class ModelCatalogControl(QWidget):
         self.cancel_button.setVisible(self._busy)
 
     def cancel(self):
+        self._timer.stop()
         self._cancel.set()
         self._cancel = Event()
         self._events = Queue()
@@ -83,8 +85,11 @@ class ModelCatalogControl(QWidget):
     def _replace_models(self, models):
         # Loading a catalog must never select a new model or discard a typed ID.
         models = tuple(models)
+        if models == self._models:
+            return
         current = self.combo.currentText()
-        self.combo.blockSignals(True)
+        blocked = self.combo.blockSignals(True)
+        self.combo.setUpdatesEnabled(False)
         try:
             self.combo.clear()
             for model in models:
@@ -96,14 +101,18 @@ class ModelCatalogControl(QWidget):
                 self.combo.model().item(index).setEnabled(not denied)
             self.combo.setCurrentIndex(-1)
             self.combo.setEditText(current)
+            self._models = models
         finally:
-            self.combo.blockSignals(False)
-        self.models_changed.emit(tuple(models))
+            self.combo.blockSignals(blocked)
+            self.combo.setUpdatesEnabled(True)
+        self.models_changed.emit(models)
 
     def invalidate(self, *_):
         if self._closed:
             return
         # Keep the manual selection, but discard access flags from another key.
+        if self._busy:
+            self.cancel()
         self._replace_models(tuple(Model(model) for model in AI_FALLBACK_MODELS))
         self.status.setText("Параметры API изменились. Загрузите каталог по кнопке или введите ID вручную.")
 
@@ -119,6 +128,7 @@ class ModelCatalogControl(QWidget):
         self._button_state()
         self.status.setText("Загружаем модели для текущего API-ключа…")
         Thread(target=catalog_worker, args=(auth, self._events, self._cancel), daemon=True).start()
+        self._timer.start()
 
     def _poll(self):
         if self._closed:
@@ -128,6 +138,7 @@ class ModelCatalogControl(QWidget):
                 _, auth, models, error = self._events.get_nowait()
             except Empty:
                 return
+            self._timer.stop()
             self._busy = False
             self._button_state()
             try:
@@ -144,6 +155,7 @@ class ModelCatalogControl(QWidget):
 
     def shutdown(self):
         self._closed = True
+        self._busy = False
         self._cancel.set()
         self._timer.stop()
 
@@ -172,6 +184,7 @@ class CheckedModelCombo(NoWheelComboBox):
         self._selected = list(dict.fromkeys(selected))
         self._syncing = True
         self.blockSignals(True)
+        self.setUpdatesEnabled(False)
         try:
             self.clear()
             choices = {model.id: model for model in models}
@@ -190,6 +203,7 @@ class CheckedModelCombo(NoWheelComboBox):
         finally:
             self.blockSignals(False)
             self._syncing = False
+            self.setUpdatesEnabled(True)
         self._caption()
 
     def _changed(self, item):

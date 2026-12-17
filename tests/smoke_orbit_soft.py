@@ -102,14 +102,15 @@ def main():
             row.button.setChecked(False)
             window.animations_control.setChecked(False)
             assert not row.content.isVisible() and row.reveal.maximumHeight() == 0
-            # Inner tab transitions also settle to crisp native controls.
+            # Only the tab indicator animates.
             window.settings_tabs.setCurrentIndex(0)
             window.animations_control.setChecked(True)
             window.settings_tabs.setCurrentIndex(2)
             QTest.qWait(30)
-            assert window.settings_tabs._page_transition.isVisible()
-            QTest.qWait(400)
-            assert not window.settings_tabs._page_transition.isVisible()
+            assert row.button.isVisible() and not window.channel.isVisible()
+            assert window.settings_tabs.tabBar()._motion.state() == QAbstractAnimation.Running
+            QTest.qWait(750)
+            assert window.settings_tabs.tabBar()._motion.state() == QAbstractAnimation.Stopped
             window.animations_control.setChecked(False)
             # Star animation is local and pauses in every required state.
             header = window.orbit_header

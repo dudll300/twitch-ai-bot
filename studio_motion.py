@@ -2,12 +2,20 @@
 from math import exp
 
 from PySide6.QtCore import Qt, QRectF, QAbstractAnimation, Signal, QTimer
-from PySide6.QtGui import QPainter, QColor, QLinearGradient
+from PySide6.QtGui import QPainter, QColor, QLinearGradient, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
 
 def enabled():
     return QApplication.instance().property("animations") is not False
+
+
+def pause_background(widget):
+    """Keep the decorative clock out of interactive frames in this window."""
+    if widget.isVisible():
+        header = getattr(widget.window(), "orbit_header", None)
+        if header is not None:
+            header.pause_background()
 
 
 def smooth(value):
@@ -92,8 +100,14 @@ class NavigationSurface(QWidget):
         self.motion = SpringMotion(self, (0, 0, 0, 0), self._advance, frequency=25, tolerance=.04)
 
     def _advance(self, values):
-        self._indicator = QRectF(*values)
-        self.update()
+        old, new = self._indicator, QRectF(*values)
+        if old == new:
+            return
+        self._indicator = new
+        pause_background(self)
+        dirty = QRegion(old.toAlignedRect().adjusted(-2, -2, 2, 2))
+        dirty |= new.toAlignedRect().adjusted(-2, -2, 2, 2)
+        self.update(dirty)
 
     def select(self, button, *, immediate=False):
         self._button = button

@@ -357,8 +357,41 @@ class Autonomous:
         self.recent_candidates = deque(maxlen=20)
         self.consumed_ids = deque(maxlen=1000)
         self.quota_error = False
+        self._safety_stat = None
+        self._last_ui_status = ""
+        self._last_ui_reason = ""
         self._load_quota()
         self.refresh()
+
+    def emit_status(self, last_status=None, last_reason=None):
+        """Emit safe scalar quota/status telemetry outside critical send paths."""
+        with self._state_lock:
+            now = self.clock()
+            if last_status is not None:
+                self._last_ui_status = str(last_status)
+                raw_reason = "" if last_reason is None else str(last_reason).split(",", 1)[0].strip()
+                self._last_ui_reason = raw_reason if re.fullmatch(r"[a-z0-9_]{1,48}", raw_reason) else ""
+            payload = dict(
+                enabled=bool(self.settings.enabled),
+                mode=self.settings.mode,
+                requests_used=sum(now - stamp < 3600 for stamp in self.requests),
+                requests_limit=int(self.settings.request_hourly_limit),
+                replies_used=sum(now - stamp < 3600 for stamp in self.quota),
+                replies_limit=int(self.settings.hourly_limit),
+                last_status=self._last_ui_status,
+                last_reason=self._last_ui_reason,
+            )
+        emit_ui("autonomous", **payload)
+
+    def refresh_safety(self):
+        try:
+            stat = self.safety_store.path.stat()
+            marker = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            marker = None
+        if marker != self._safety_stat:
+            self._safety_stat = marker
+            self.safety_store.snapshot()
 
     def _print_event(self, event):
         print("AUTO_EVENT " + json.dumps(event, ensure_ascii=False), flush=True)
@@ -416,6 +449,7 @@ class Autonomous:
         self.event("settings", reason=("Настройки повреждены: режим выключен." if revision == "invalid" else
                    "Режим выключен." if not settings.enabled else
                    "Предпросмотр включён." if settings.mode == "preview" else "Публикация включена."))
+        self.emit_status("settings", "settings_invalid" if revision == "invalid" else "")
 
     def schedule(self, base=None, started_at=None):
         if base is None:
@@ -749,6 +783,7 @@ class Autonomous:
             await asyncio.to_thread(self.history_store.flush_moderation)
         self.refresh()
         self.refresh_local()
+        self.refresh_safety()
         if self.pending is not None and self.pending.future.done():
             pending = self.pending
             self.pending = None
@@ -793,11 +828,14 @@ class Autonomous:
                     elif pending.request_trace.attempts['selector'] or pending.request_trace.selector_silent:
                         self.schema_errors = 0
                 if completion_error is None and not current():
-                    await self.finish_history(pending, "skipped", reason=cancellation_reason('cancelled'))
+                    cancel_code = cancellation_reason('cancelled')
+                    await self.finish_history(pending, "skipped", reason=cancel_code)
                     self.event("error" if self.quota_error else "skipped", reason=(
                         "Не удалось сохранить счётчик AI-запросов. Самостоятельные запросы остановлены."
                         if self.quota_error else
                         "Подготовленная реплика отменена: изменились настройки, контекст или очередь наград либо истёк срок ответа."))
+                    self.emit_status("error" if self.quota_error else "skipped",
+                                     "quota_storage_error" if self.quota_error else cancel_code)
                 else:
                     try:
                         stage = "autonomous_validation"
@@ -869,13 +907,16 @@ class Autonomous:
                                 self.consecutive_silents = min(4, self.consecutive_silents + 1)
                             await self.finish_history(pending, "silent", decision=decision)
                             self.event("silent", action=decision.action, reason=decision.reason)
+                            self.emit_status("silent", decision.reason)
                         elif not valid() or (decision.action == "reply" and not decision.target and not self.settings.allow_unaddressed):
                             reason = cancellation_reason('Повод устарел или обсуждение сменилось.')
                             await self.finish_history(pending, "skipped", decision=decision, reason=reason)
                             self.event("skipped", reason=reason)
+                            self.emit_status("skipped", reason if re.fullmatch(r"[a-z0-9_]{1,48}", reason) else "stale_context")
                         elif repeats(text, previous):
                             await self.finish_history(pending, "skipped", decision=decision, reason="Повтор недавней реплики или вопроса.")
                             self.event("skipped", reason="Повтор недавней реплики или вопроса.")
+                            self.emit_status("skipped", "repeated_reply")
                         elif self.settings.mode == "preview":
                             # No await between the final reservation and display.
                             # SQLite records the outcome once, after this boundary.
@@ -888,6 +929,7 @@ class Autonomous:
                                                creative_card_id, self.cfg.get("AI_API_KEY", ""))) if creative_card_id else "",
                                            target=decision.target, basis=decision.basis)
                             await self.finish_history(pending, "preview", decision=decision)
+                            self.emit_status("preview", decision.reason)
                         else:
                             kwargs = {"local_bundle": local_bundle, "creative_card_id": creative_card_id} if creative_card_id is not None else {}
                             kwargs["approval"] = approval
@@ -911,6 +953,8 @@ class Autonomous:
                             self.event("published" if sent else "skipped", text if sent else "", decision.reason,
                                        final_reason,
                                        target=decision.target if sent else "", basis=decision.basis if sent else ())
+                            self.emit_status("published" if sent else "skipped",
+                                             decision.reason if sent else (final_reason if re.fullmatch(r"[a-z0-9_]{1,48}", final_reason) else "cancelled"))
                     except (SafetyBlocked, PrivacyViolation, PrivacyAnalysisLimit, PrivacyCheckError) as exc:
                         review = (exc.review if isinstance(exc, SafetyBlocked) else
                             SafetyReview('blocked' if isinstance(exc, PrivacyViolation) else 'error', '',
@@ -921,6 +965,7 @@ class Autonomous:
                         reason = ','.join(review.reasons)
                         await self.finish_history(pending, 'error' if review.status == 'error' else 'cancelled' if review.status == 'cancelled' else 'rejected', reason=reason)
                         self.event("skipped", reason=reason)
+                        self.emit_status("error" if review.status == "error" else "skipped", reason)
                     except RequestCancelled as exc:
                         status = 'error' if exc.code == 'quota_storage_error' else 'cancelled'
                         if pending.review_ref is not None:
@@ -933,6 +978,7 @@ class Autonomous:
                         self.event('error' if status == 'error' else 'skipped', reason=(
                             'Не удалось сохранить счётчик AI-запросов. Самостоятельные запросы остановлены.'
                             if status == 'error' else exc.code))
+                        self.emit_status('error' if status == 'error' else 'skipped', exc.code)
                     except Exception as exc:
                         code = exc.code if isinstance(exc, ParticipationError) else "autonomous_timeout" if isinstance(exc, TimeoutError) else stage
                         if pending.review_ref is not None:
@@ -940,6 +986,7 @@ class Autonomous:
                         await self.finish_history(pending, "send_error" if code == "autonomous_send" else "error", reason=code)
                         # Raw rejected provider payloads and credentials are never retained.
                         self.event("error", reason=code)
+                        self.emit_status("error", code)
                         cooldown = not schema_error or self.schema_errors >= 3
             with self._state_lock:
                 if pending.generation == self.generation:
@@ -956,9 +1003,11 @@ class Autonomous:
                         self.schedule(pending.base_delay, pending.started_at)
             self.reviewing = None
         if self.preparing is not None or self.pending is not None or self.reviewing is not None or self.clock() < self.next_check:
+            self.emit_status()
             return
         now = self.clock()
         if not self.settings.enabled or self.batch_started is None:
+            self.emit_status()
             return
         if not self.eligible():
             if len(self.requests) >= self.settings.request_hourly_limit or len(self.quota) >= self.settings.hourly_limit:
@@ -969,15 +1018,20 @@ class Autonomous:
                     reason = ('quota_exhausted' if len(self.requests) >= self.settings.request_hourly_limit
                               else 'publication_quota_exhausted')
                     await self.record_selector_skip(reason)
+                    self.emit_status("skipped", reason)
+            else:
+                self.emit_status()
             return
         if (now - self.last_message_at < self.settings.settle_seconds
                 and now - self.batch_started < self.settings.max_wait_seconds):
+            self.emit_status()
             return
         policy = self.safety_store.snapshot()
         if policy.error:
             if not getattr(self, '_safety_error_reported', False):
                 self._safety_error_reported = True
                 self.event('error', reason='settings_invalid')
+                self.emit_status('error', 'settings_invalid')
                 if self.history_store is not None:
                     await asyncio.to_thread(self.history_store.safety_event, 'autonomous',
                         SafetyReview('error', '', ('settings_invalid',), policy_version=policy.version))
@@ -993,6 +1047,7 @@ class Autonomous:
         if not new_ids:
             if expired:
                 await self.record_selector_skip('ttl_expired', expired)
+                self.emit_status("skipped", "ttl_expired")
             return
         base_delay = self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
         if self.executor is None:

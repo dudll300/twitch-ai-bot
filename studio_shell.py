@@ -1,7 +1,7 @@
 """Shared desktop actions, onboarding and preference controls."""
 from copy import deepcopy
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QAbstractAnimation, QPropertyAnimation
 from PySide6.QtWidgets import (QApplication, QPushButton, QTabWidget,
                               QVBoxLayout, QWidget, QGridLayout)
 
@@ -73,17 +73,20 @@ class StudioShell:
         return tabs
 
     def _appearance_changed(self, *_):
-        from studio_artwork import PageTransition
         theme_changed = self.theme_control.currentData() != self._ui_state["theme"]
-        previous = self._theme_transition.snapshot() if theme_changed and self.animations_control.isChecked() and self.isVisible() else None
         self._ui_state.update(theme=self.theme_control.currentData(), animations=self.animations_control.isChecked())
         QApplication.instance().setProperty("animations", self._ui_state["animations"])
         if theme_changed or not self._ui_state["animations"]:
-            for transition in self.findChildren(PageTransition):
-                transition.finish()
+            self.orbit_header.caption_transition.finish()
         if not self._ui_state["animations"]:
+            self.sidebar.finish()
             for spring in self.findChildren(SpringMotion):
-                spring.finish()
+                if spring.state() != QAbstractAnimation.Stopped:
+                    spring.finish()
+            for popup in self.findChildren(QPropertyAnimation):
+                if popup.propertyName() == b"windowOpacity" and popup.state() != QAbstractAnimation.Stopped:
+                    popup.setCurrentTime(popup.duration())
+                    popup.stop()
             self.orbit_header.reset_motion()
             for area in self.findChildren(OrbitScrollArea):
                 area.stop_scroll(settle=True)
@@ -97,8 +100,6 @@ class StudioShell:
             finally:
                 self.setUpdatesEnabled(True)
                 self.update()
-            if previous is not None:
-                self._theme_transition.start(previous)
         self._persist_preferences()
 
     def _refresh_icons(self):
@@ -221,9 +222,29 @@ class StudioShell:
             versions = {3: ("autonomous", self.autonomous_page.revision),
                         4: ("safety", self.safety_page.applied.version),
                         7: ("context", self.local_context_page.saved.revision)}
+            for sec, ver in versions.values():
+                digest = revision_id(ver)
+                prev = self._seen_live_revisions.get(sec)
+                if prev is not None and prev != digest:
+                    self._pending_live_saves[sec] = digest
+                self._seen_live_revisions[sec] = digest
             section, version = versions[index]
-            confirmed = self._runtime.settings.get(section) == revision_id(version)
-            caption = "Используется ботом" if confirmed else "Сохранено · ожидается обработка ботом"
+            expected = revision_id(version)
+            worker_ver = self._runtime.settings.get(section)
+            invalid_digests = (revision_id("invalid"), revision_id("unavailable"))
+            has_error = (worker_ver in invalid_digests
+                         or (section == "safety" and bool(self.safety_page.applied.error))
+                         or (section == "context" and bool(self.local_context_page.saved.error))
+                         or (section == "autonomous" and self.autonomous_page.revision == "invalid"))
+            if worker_ver == expected and not has_error:
+                self._pending_live_saves.pop(section, None)
+                caption = "Используется ботом"
+            elif has_error:
+                caption = "Сохранено · ошибка применения"
+            elif self._pending_live_saves.get(section) == expected:
+                caption = "Сохранено · ожидается применение"
+            else:
+                caption = "Сохранено · применение не подтверждено"
         show_all = any(not editor or number != index for number in changed)
         if show_all:
             caption += f" · черновиков: {len(changed)}" if editor and not dirty else f" · разделов: {len(changed)}"

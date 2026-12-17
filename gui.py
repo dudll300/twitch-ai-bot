@@ -28,10 +28,9 @@ from reply_rules import ANSWER_MAX_CHARS, upgrade_generated_prompt
 from settings import load_settings, save_settings
 from studio_shell import StudioShell
 from studio_dashboard import Dashboard
-from studio_artwork import OrbitHeader, PageTransition
+from studio_artwork import OrbitHeader
 from studio_motion import NavigationSurface
-from studio_controls import StudioStack
-from runtime_events import RuntimeState, PREFIX
+from runtime_events import RuntimeState, PREFIX, revision_id
 from process_output import ProcessLines
 from ui_state import load_ui_state
 from gui_theme import apply_theme
@@ -88,6 +87,8 @@ class MainWindow(StudioShell, QMainWindow):
         self._startup_revision = self._active_revision = 0
         self._runtime = RuntimeState()
         self._active_values = {}
+        self._pending_live_saves = {}
+        self._seen_live_revisions = {}
         self.resize(min(self._ui_state["width"], available.width() - 24), min(self._ui_state["height"], available.height() - 48))
         values, prompt = load_settings(self._root)
         if all(values.get(key, "").strip() for key in ("TWITCH_CHANNEL", "TWITCH_BOT_NAME", "TWITCH_CLIENT_ID", "AI_API_KEY", "AI_MODEL", "AI_BASE_URL")):
@@ -127,7 +128,9 @@ class MainWindow(StudioShell, QMainWindow):
         self.navigation_surface = side_contents
         panel_layout = QVBoxLayout(self.sidebar.panel)
         panel_layout.setContentsMargins(0, 0, 0, 0)
-        panel_layout.addWidget(scroll_page(side_contents, ambient=False))
+        self._side_scroll = scroll_page(side_contents, ambient=False)
+        self._side_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        panel_layout.addWidget(self._side_scroll)
         side = QVBoxLayout(side_contents)
         self._side_layout = side
         side.setContentsMargins(8, 20, 8, 16)
@@ -271,9 +274,8 @@ class MainWindow(StudioShell, QMainWindow):
         for name, sizes in self._ui_state["splitters"].items():
             self._detail_views[name].restore_sizes(sizes)
         self.safety_page.test_requested.connect(self._test_security)
+        self.safety_page.policy_changed.connect(self.testing_page.diagnostic.update_policy)
         self.safety_page.history_requested.connect(self._security_history)
-        self._transition = PageTransition(self.pages)
-        self._theme_transition = PageTransition(body, kind="theme")
         content_layout.addWidget(self.pages, 1)
         main.addWidget(content, 1)
 
@@ -369,33 +371,42 @@ class MainWindow(StudioShell, QMainWindow):
         self._sidebar_expanded = expanded
         wide = self.width() >= 1180
         labels = wide and self._show_nav_labels
+        short_rail = not labels and self.height() < 600
         self.menu_button.setChecked(labels if wide else expanded)
         caption = ("Свернуть меню" if labels else "Развернуть меню") if wide else ("Скрыть меню" if expanded else "Показать меню")
         for button in self.nav_buttons:
             button.setText(button.accessibleName() if labels else "")
+            if labels:
+                button.setMinimumHeight(0)
+                button.setMaximumHeight(16777215)
+            else:
+                button.setFixedHeight(32 if short_rail else 38)
         for heading in self._sidebar_aux:
             heading.setVisible(labels)
         self._folder_button.setText("Папка с данными" if labels else "")
-        self.nav_buttons[PAGE_AUTONOMOUS].setMinimumHeight(54 if labels else 0)
+        if labels:
+            self._folder_button.setMinimumHeight(0)
+            self._folder_button.setMaximumHeight(16777215)
+            self.nav_buttons[PAGE_AUTONOMOUS].setMinimumHeight(54)
+        else:
+            self._folder_button.setFixedHeight(32 if short_rail else 38)
+        self._side_layout.setContentsMargins(8, 6 if short_rail else 12, 8, 6 if short_rail else 10)
+        self._side_layout.setSpacing(2 if short_rail else 4 if not labels else 6)
         self.sidebar.panel_width = 206 if labels else 74
         self.sidebar.panel.setFixedWidth(self.sidebar.panel_width)
         self.menu_button.setToolTip(caption)
         self.menu_button.setAccessibleName(caption)
         self.setMinimumSize(self._expanded_minimum if expanded else self._collapsed_minimum)
-        self.sidebar.set_expanded(expanded, animate and self._ui_state["animations"])
+        self.sidebar.set_expanded(expanded)
 
     def _navigate(self, index):
         if index == PAGE_TESTING:
             self.testing_page.refresh_profiles()
-        changed = self.pages.currentIndex() != index
-        previous = self._transition.snapshot() if changed and self.isVisible() and self._ui_state["animations"] else None
         self.pages.setCurrentIndex(index)
         self.nav_buttons[index].setChecked(True)
         self.navigation_surface.select(self.nav_buttons[index])
         self.orbit_header.set_page(PAGES[index][0], index == PAGE_ACTIVITY, PAGES[index][1])
         self._refresh_workspace()
-        if previous is not None:
-            self._transition.start(previous)
 
     def _test_credentials(self):
         saved_key = saved_provider_key(read_config(self._root / '.env'), self.base_url.text()) if not self.api_key.text().strip() else ''
@@ -427,6 +438,7 @@ class MainWindow(StudioShell, QMainWindow):
         kind = 'reward' if scenario == 'reward' else 'autonomous' if scenario in ('autonomous', 'preview') else ''
         self.history_page.kind.setCurrentIndex(self.history_page.kind.findData(kind))
         self.history_page.status.setCurrentIndex(self.history_page.status.findData('preview' if scenario == 'preview' else ''))
+        self.history_page.session_filter.setCurrentIndex(0)
         self.history_page.search.clear()
         self.history_page.refresh(reset=True)
         self._navigate(PAGE_HISTORY)
@@ -522,35 +534,16 @@ class MainWindow(StudioShell, QMainWindow):
         self.behavior_mode.addItems(("Редактировать", "Создать", "Улучшить"))
         self.behavior_mode.setAccessibleName("Работа с характером бота")
         layout.addWidget(SegmentedControl(self.behavior_mode))
-        companion = QWidget()
-        companion_layout = QVBoxLayout(companion)
-        companion_layout.setContentsMargins(0, 0, 0, 0)
-        companion_layout.setSpacing(20)
-        rhythm, rhythm_layout = card("Ритм ответа")
-        rhythm_layout.addWidget(label(f"До {ANSWER_MAX_CHARS} символов", "reply", True))
-        rhythm_layout.addWidget(label("Короткий ответ легче заметить в быстром чате. Язык, интонацию и отношение к спойлерам задайте в инструкции.", "muted", True))
-        companion_layout.addWidget(rhythm)
-        preview, preview_layout = card("Сначала — пробный разговор")
-        preview_layout.addWidget(label("Проверьте характер на своём вопросе. Тест использует черновик инструкции и не отправляет ответ в Twitch.", "muted", True))
-        test = QPushButton("Попробовать вопрос")
-        test.clicked.connect(self._test_prompt)
-        preview_layout.addWidget(test)
-        companion_layout.addWidget(preview)
-        companion_layout.addStretch()
-        editor_columns = ResponsiveColumns(main, companion, threshold=850, ratios=(3, 2))
+        self.prompt.setMinimumHeight(320)
         self.prompt_builder = PromptBuilder(self._test_credentials, self.prompt.toPlainText,
                                             self.prompt.setPlainText)
-        self.behavior_pages = StudioStack()
-        self.behavior_pages.addWidget(scroll_page(editor_columns))
+        self.behavior_pages = QStackedWidget()
+        self.behavior_pages.addWidget(scroll_page(main))
         self.behavior_pages.addWidget(scroll_page(self.prompt_builder))
         layout.addWidget(self.behavior_pages, 1)
-        self._behavior_mode_index = 0
         def mode_changed(index):
-            direction = 1 if index > self._behavior_mode_index else -1
-            self._behavior_mode_index = index
-            self.behavior_pages.switch(0 if index == 0 else 1,
-                lambda: self.prompt_builder.set_operation_mode("improve" if index == 2 else "create"),
-                direction=direction)
+            self.prompt_builder.set_operation_mode("improve" if index == 2 else "create")
+            self.behavior_pages.setCurrentIndex(0 if index == 0 else 1)
         self.behavior_mode.currentIndexChanged.connect(mode_changed)
         return page
 
@@ -561,6 +554,7 @@ class MainWindow(StudioShell, QMainWindow):
         self.dashboard.test_requested.connect(self._test_prompt)
         self.dashboard.setup_requested.connect(self._open_setup)
         self.dashboard.autonomy_requested.connect(lambda: self._navigate(PAGE_AUTONOMOUS))
+        self.dashboard.autonomy_mode_changed.connect(self._dashboard_autonomy_mode)
         self.questions_label = self.dashboard.metrics["questions"]
         self.answers_label = self.dashboard.metrics["answers"]
         self.auth_hint = self.dashboard.auth_hint
@@ -596,6 +590,9 @@ class MainWindow(StudioShell, QMainWindow):
         configured = all(source.get(key, "").strip() for key in ("TWITCH_CHANNEL", "TWITCH_BOT_NAME", "TWITCH_CLIENT_ID", "AI_API_KEY", "AI_MODEL", "AI_BASE_URL"))
         self.dashboard.setup_card.setVisible(not configured)
         self.dashboard.update_state(self._runtime)
+        session = self._runtime.session if self._running_gui else ""
+        for page in (self.dashboard, self.history_page, self.safety_page):
+            page.session_refresh.set_session(session)
         self.orbit_header.update_state(self._runtime)
         self.dashboard.inspector_title.setText("Используется ботом" if self._running_gui else "Сохранённые настройки")
 
@@ -710,10 +707,30 @@ class MainWindow(StudioShell, QMainWindow):
                 "AI_BASE_URL": self.base_url, "AI_API_KEY": self.api_key,
                 "AI_MODEL": self.model, "AI_FALLBACK_MODELS": self.fallback_models}
 
+    def _dashboard_autonomy_mode(self, choice):
+        ok = self.autonomous_page.set_live_mode(choice)
+        if ok:
+            self.notice.hide()
+        elif self.autonomous_page.error.text():
+            self.notice.setText(self.autonomous_page.error.text())
+            self.notice.show()
+        self._update_changes()
+        self._refresh_workspace()
+
     def _set_running(self, running):
+        was_running = self._running_gui
         self._running_gui = running
         if not running:
             self._pending_restart = False
+            self._pending_live_saves.clear()
+            self._seen_live_revisions.clear()
+        elif not was_running:
+            self._pending_live_saves.clear()
+            self._seen_live_revisions = {
+                "autonomous": revision_id(self.autonomous_page.revision),
+                "safety": revision_id(self.safety_page.applied.version),
+                "context": revision_id(self.local_context_page.saved.revision),
+            }
         self.autonomous_page.set_running(running)
         self.local_context_page.set_running(running)
         self.prompt_builder.set_editable(True)
@@ -738,8 +755,6 @@ class MainWindow(StudioShell, QMainWindow):
         self._content_layout.setSpacing(6 if short else 12)
         self.orbit_header.set_short(short)
         self.restart_button.setText("" if compact else "Перезапустить")
-        self._side_layout.setContentsMargins(8, 8, 8, 8)
-        self._side_layout.setSpacing(3 if short else 6)
         self._set_sidebar(self.width() >= 1180 or self._sidebar_expanded, animate=False)
         if hasattr(self, "dashboard"):
             self._refresh_workspace()
@@ -780,11 +795,9 @@ class MainWindow(StudioShell, QMainWindow):
         self._active_values = dict(self._saved_values)
         self._active_revision = self._startup_revision
         self._pending_restart = False
-        self.dashboard.session = ""
-        self.dashboard.feed.clear()
         self.auth_hint.reset()
         self._navigate(PAGE_ACTIVITY)
-        self.autonomous_page.log.clear()
+        self.autonomous_page.clear_events()
         self.questions_label.setText("0")
         self.answers_label.setText("0")
         self.log.clear()

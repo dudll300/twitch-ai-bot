@@ -284,8 +284,8 @@ def main() -> None:
         assert window.sidebar.width() == window.sidebar.panel_width
         assert window.profiles_editor.remove_button.property("variant") == "danger"
         window._navigate(1)
-        wait_for(lambda: not window._transition.isVisible(), "Page transition did not finish")
-        assert not window._transition.isVisible()
+        assert window.pages.currentWidget() is window.pages.widget(1)
+        assert window.behavior_pages.currentWidget().isVisible()
         assert not any("Настроить" in button.text() for button in window.pages.widget(1).findChildren(gui.QPushButton))
         window.close()
         with patch.object(gui, "data_dir", return_value=root):

@@ -9,13 +9,12 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtCore import Qt, QSize, QPoint, QPointF, QAbstractAnimation
-from PySide6.QtGui import QImage, QPixmap, QWheelEvent
+from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QVBoxLayout, QStackedWidget
+from PySide6.QtWidgets import QApplication, QVBoxLayout, QStackedWidget, QLineEdit, QWidget
 import gui
 from message_history import MessageHistory
 from studio_controls import OrbitScrollArea, StudioTabs
-from studio_artwork import PageTransition
 from studio_surfaces import GlowSurface
 from ui_widgets import Disclosure, card, label
 
@@ -65,7 +64,7 @@ def main():
                     window.resize(size)
                     window._navigate(gui.PAGE_ACTIVITY)
                     app.processEvents()
-                    targets = [row for row in window.dashboard.findChildren(Disclosure) if row.title in ("Состояние подключений", "Настройки сессии")]
+                    targets = [row for row in window.dashboard.findChildren(Disclosure) if row.title in ("Настройки сессии", "Технический журнал")]
                     targets.append(window.testing_page.catalog_disclosure)
                     for disclosure in targets:
                         window.animations_control.setChecked(False)
@@ -85,6 +84,7 @@ def main():
                         assert first < area.viewport().height() - 40, (disclosure.title, size, first, area.viewport().height())
                         assert bar.value() >= before, "Opening jumped backwards"
                         wait_for(lambda: stopped(disclosure._reveal_motion) and not disclosure._visibility_pending, "Disclosure did not settle")
+                        assert area._reveal_owner is None
                         top = disclosure.button.mapTo(area.viewport(), QPoint()).y()
                         first = disclosure.content.mapTo(area.viewport(), QPoint()).y()
                         assert top >= -2 and first <= area.viewport().height() - 40, (disclosure.title, size, top, first)
@@ -93,6 +93,7 @@ def main():
                             assert model_top < area.viewport().height() - 40, "Comparison models are still below the viewport"
                         QTest.mouseClick(disclosure.button, Qt.LeftButton)
                         wait_for(lambda: stopped(disclosure._reveal_motion) and not disclosure._visibility_pending, "Collapse did not settle")
+                        assert area._reveal_owner is None
                         assert not disclosure.reveal.isVisible()
                         top = disclosure.button.mapTo(area.viewport(), QPoint()).y()
                         assert -2 <= top < area.viewport().height(), "Closing lost the disclosure heading"
@@ -123,7 +124,7 @@ def main():
                 wait_for(lambda: page._detail_id == ids[-2], "New detail did not arrive")
             assert page.answer.toPlainText() == "Answer 2"
             assert all(button.isEnabled() for button in page.copy_buttons)
-            assert page._detail_transition._motion.duration() == window._transition._motion.duration()
+            assert page.answer.isVisible()
             selection = page.entries.itemDelegate().selection
             page.entries.setCurrentRow(2)
             QTest.qWait(45)
@@ -136,9 +137,9 @@ def main():
             page.entries.setCurrentRow(3)
             wait_for(lambda: page._detail_id == ids[0] and stopped(selection.motion), "Rapid row navigation did not settle")
             assert page.answer.toPlainText() == "Answer 0"
-            wait_for(lambda: not page._detail_transition.isVisible(), "Detail transition did not settle")
+            assert page.answer.isVisible() and page.entries.currentRow() == 3
             window.close()
-    # The outgoing frame must be captured before native QTabWidget changes it.
+    # Each incoming editor is immediately interactive, even mid-indicator.
     tabs = StudioTabs()
     tabs.resize(520, 360)
     for caption in ("First", "Second"):
@@ -146,46 +147,30 @@ def main():
         layout = QVBoxLayout(surface)
         panel, body = card("Identical chrome")
         body.addWidget(label(caption))
+        body.addWidget(QLineEdit())
         layout.addWidget(panel)
         tabs.addTab(surface, caption)
     tabs.show()
     app.processEvents()
     app.setProperty("animations", True)
     stack = tabs.findChild(QStackedWidget)
-    for iteration in range(12):
-        before = stack.grab().toImage().convertToFormat(QImage.Format_RGBA8888)
-        tabs.setCurrentIndex(1 - tabs.currentIndex())
-        transition = tabs._page_transition
-        assert transition.isVisible() and transition._capture_pending, "The pending capture exposed the destination"
-        assert transition._old.toImage().convertToFormat(QImage.Format_RGBA8888) == before, "Captured an already switched tab"
-        QTest.qWait(45)
-    wait_for(lambda: not transition.isVisible(), "Rapid tabs did not settle")
-    assert transition._old.isNull() and not transition._input_widgets
+    with patch.object(QWidget, "grab", side_effect=AssertionError("Captured the tab")):
+        for iteration in range(12):
+            previous = tabs.currentWidget()
+            tabs.setCurrentIndex(1 - tabs.currentIndex())
+            current = tabs.currentWidget()
+            assert stack.currentWidget() is current and current.isVisible() and not previous.isVisible()
+            editor = current.findChild(QLineEdit)
+            editor.setFocus()
+            QTest.keyClicks(editor, "a")
+            assert editor.text() == "a" * (iteration // 2 + 1)
+            assert not stopped(tabs.tabBar()._motion)
+            QTest.qWait(20)
+    wait_for(lambda: stopped(tabs.tabBar()._motion), "Rapid tabs did not settle")
+    assert tabs.tabBar()._indicator.center() == tabs.tabBar().tabRect(tabs.currentIndex()).toRectF().center()
     assert all(surface.testAttribute(Qt.WA_OpaquePaintEvent) for surface in tabs.findChildren(GlowSurface))
-    # Outside the narrow seam, pixels must belong to one frame, rather than
-    # superimposed outgoing/incoming labels across the whole content area.
-    transition.finish()
-    transition = PageTransition(tabs, kind="tabs")
-    transition.setGeometry(tabs.rect())
-    transition._old, transition._new = QPixmap(tabs.size()), QPixmap(tabs.size())
-    transition._old.fill(Qt.red)
-    transition._new.fill(Qt.green)
-    transition.show()
-    ratio = tabs.devicePixelRatioF()
-    for direction in (-1, 1):
-        transition.direction = direction
-        for step in range(21):
-            transition._advance(step / 20)
-            picture = transition.grab().toImage()
-            mixed = sum(picture.pixelColor(round(x * ratio), round(50 * ratio)).red() > 0 and
-                        picture.pixelColor(round(x * ratio), round(50 * ratio)).green() > 0
-                        for x in range(tabs.width()))
-            assert mixed <= 26, "Inner tabs superimposed both pages outside the soft seam"
-            assert all(sum(picture.pixelColor(round(x * ratio), round(50 * ratio)).getRgb()[:2]) >= 253
-                       for x in range(tabs.width())), "The replacement seam darkened opaque captures"
-    transition.finish()
     tabs.close()
-    print("Orbit follow: visible disclosure opening, anchored closing, manual takeover, retained async history details, travelling row selection and atomic rapid tab captures passed.")
+    print("Orbit follow: anchored disclosures, manual takeover, async details, travelling selection and immediate tab input passed.")
 
 
 if __name__ == "__main__":

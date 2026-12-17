@@ -122,6 +122,7 @@ def main():
                 window.process, "start") as start, patch.object(gui, "save_settings") as save:
             builder.improve_button.click()
             wait_for(entered.is_set)
+            assert builder._timer.isActive()
             assert builder._busy and not builder.generate_button.isEnabled() and not builder.improve_button.isEnabled()
             builder.start_generation()
             builder.improve_wishes.setPlainText("Изменение пожеланий после клика")
@@ -134,6 +135,7 @@ def main():
             assert data["topics"] == DEFAULT_TOPICS  # New-prompt settings do not leak into improvement.
             release.set()
             wait_for(lambda: not builder._busy)
+            assert not builder._timer.isActive()
             assert window.prompt.toPlainText() == "Правка общего во время запроса"
             assert CORE_RULES in builder.preview.toPlainText()
             assert "entered-builder-key" not in builder.preview.toPlainText()

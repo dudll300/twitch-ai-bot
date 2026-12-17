@@ -24,6 +24,9 @@ def main() -> int:
         emit_ui("lifecycle", state="starting", channel=cfg["TWITCH_CHANNEL"],
                 model=cfg["AI_MODEL"], reward=cfg["TWITCH_REWARD_TITLE"])
         emit_ui("settings", section="autonomous", version=bot.autonomous.revision)
+        bot.safety_store.snapshot()
+        bot.local_context.snapshot()
+        bot.autonomous.emit_status()
         asyncio.run(bot.run())
     except (ValueError, RuntimeError) as exc:
         print(exc, flush=True)

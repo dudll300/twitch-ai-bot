@@ -8,12 +8,11 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtCore import Qt, QSize, QPoint, QPointF, QAbstractAnimation
-from PySide6.QtGui import QWheelEvent, QPixmap, QColor
+from PySide6.QtGui import QWheelEvent, QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout
 import gui
-from studio_artwork import PageTransition
-from studio_controls import OrbitScrollArea
+from studio_controls import OrbitScrollArea, StudioTabs
 from studio_surfaces import GlowSurface
 from ui_widgets import card, scroll_page, ScrollPlainTextEdit
 
@@ -116,21 +115,21 @@ def main():
     assert editor.verticalScrollBar().value() > 0
     assert area.verticalScrollBar().value() == page_value, "Inner input must stop the outer scroll tail"
     area.close()
-    # A same-color transition must not darken at the midpoint.
-    host = QWidget()
+    # Native tabs expose the correct pixels throughout indicator motion.
+    host = StudioTabs()
+    for shade in ("#466482", "#A45D72"):
+        page = QWidget()
+        page.setStyleSheet(f"background: {shade}")
+        host.addTab(page, shade)
     host.resize(320, 220)
     host.show()
-    transition = PageTransition(host)
-    frame = QPixmap(host.size())
-    frame.fill(QColor(70, 100, 130))
-    transition._old = transition._opaque(frame)
-    transition._new = transition._opaque(frame)
-    transition.setGeometry(host.rect())
-    transition._advance(.5)
-    transition.show()
-    color = transition.grab().toImage().pixelColor(150, 100)
-    assert max(abs(a - b) for a, b in zip(color.getRgb()[:3], (70, 100, 130))) <= 1, color.name()
-    transition.finish()
+    app.processEvents()
+    for index in (1, 0, 1):
+        host.setCurrentIndex(index)
+        for delay in (0, 60, 100):
+            QTest.qWait(delay)
+            image = host.grab().toImage()
+            assert image.pixelColor(image.rect().center()) == QColor(host.tabText(index))
     host.close()
     # A scrolled card may not leave a halo above its viewport.
     surface = GlowSurface()
@@ -154,7 +153,7 @@ def main():
     origin = nested.viewport().mapTo(surface, QPoint())
     assert image.pixelColor(origin.x() - 6, origin.y() - 6) == image.pixelColor(1, 1), "Halo leaked above clipped content"
     surface.close()
-    print("Orbit motion: full-width stars on every tab, product name, mouse/keyboard focus, continuous wheel motion, trackpads, opaque transitions and clipped halos passed.")
+    print("Orbit motion: full-width stars, focus, wheel motion, trackpads, native tab colors and clipped halos passed.")
 
 
 if __name__ == "__main__":

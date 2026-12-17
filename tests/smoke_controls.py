@@ -280,11 +280,18 @@ def main():
             assert timeout == 20
             return response({"data": [{"id": "available/model"}, {"id": "denied/model", "available": False}]})
         with patch.object(testing.urllib.request, "urlopen", side_effect=catalog) as network:
+            assert not control._timer.isActive()
             control.refresh_button.click()
+            assert control._timer.isActive()
             assert control._busy and not control.refresh_button.isEnabled()
             control.refresh()  # Programmatic double click also stays harmless.
             wait_for(lambda: not control._busy)
+            assert not control._timer.isActive()
             assert network.call_count == 1
+            first = window.model.model().item(0)
+            control.refresh()
+            wait_for(lambda: not control._busy)
+            assert window.model.model().item(0) is first
         assert window.model.currentText() == "draft/model"
         assert not window._dirty
         assert (root / ".env").read_bytes() == before
@@ -301,6 +308,7 @@ def main():
             control.refresh_button.click()
             wait_for(lambda: not control._busy)
         assert "HTTP 401" in control.status.text()
+        assert not control._timer.isActive()
         assert "saved-secret" not in control.status.text()
         assert window.model.currentText() == "manual/model"
         assert window.model.isEnabled() and window.model.isEditable()
@@ -317,7 +325,9 @@ def main():
             control.refresh_button.click()
             wait_for(started.is_set)
             window.api_key.setText("new-secret")
+            assert not control._timer.isActive()
             release.set()
+            wait_for(finished.is_set)
             wait_for(lambda: not control._busy)
         assert window.model.findData("old-key-only") == -1
         assert window.model.currentText() == "manual/model"

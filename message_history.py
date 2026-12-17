@@ -179,23 +179,27 @@ class MessageHistory:
             connection.execute('DELETE FROM safety_events WHERE seq NOT IN (SELECT seq FROM safety_events ORDER BY seq DESC LIMIT 200)')
         return self._write(insert)
 
+    @staticmethod
+    def _normalize_safety_row(row):
+        item = dict(row)
+        item['reasons'] = tuple(json.loads(item['reasons']))
+        item['context_metadata'] = json.loads(item['context_metadata']) if item.get('context_metadata') is not None else None
+        item['http_attempts'] = tuple(json.loads(item['http_attempts'])) if item.get('http_attempts') is not None else None
+        item['twitch_attempted'] = bool(item['twitch_attempted']) if item.get('twitch_attempted') is not None else None
+        # Older reward events wrote default zeros without a transport trace.
+        # Correct the read view, preserving the database bytes unchanged.
+        if item['scenario'] == 'reward' and item['http_attempts'] == (0, 0, 0) and item['context_metadata'] is None:
+            item['http_attempts'] = None
+            item['twitch_attempted'] = None
+        return item
+
     def safety_recent(self, limit=20):
         def select(connection):
             if connection is None or not connection.execute("SELECT 1 FROM sqlite_master WHERE name='safety_events'").fetchone():
                 return []
-            rows = [dict(row) for row in connection.execute('SELECT * FROM safety_events ORDER BY seq DESC LIMIT ?',
-                    (max(1, min(int(limit), 200)),))]
-            for row in rows:
-                row['reasons'] = tuple(json.loads(row['reasons']))
-                row['context_metadata'] = json.loads(row['context_metadata']) if row.get('context_metadata') is not None else None
-                row['http_attempts'] = tuple(json.loads(row['http_attempts'])) if row.get('http_attempts') is not None else None
-                row['twitch_attempted'] = bool(row['twitch_attempted']) if row.get('twitch_attempted') is not None else None
-                # Older reward events wrote default zeros without a transport trace.
-                # Correct the read view, preserving the database bytes unchanged.
-                if row['scenario'] == 'reward' and row['http_attempts'] == (0, 0, 0) and row['context_metadata'] is None:
-                    row['http_attempts'] = None
-                    row['twitch_attempted'] = None
-            return rows
+            return [self._normalize_safety_row(row) for row in connection.execute(
+                'SELECT * FROM safety_events ORDER BY seq DESC LIMIT ?',
+                (max(1, min(int(limit), 200)),))]
         return self._read(select)
 
     def add(self, kind, status, *, context=None, **values):
@@ -300,6 +304,40 @@ class MessageHistory:
             return {"rows": rows[:limit], "more": len(rows) > limit}
         return self._read(select, cancel)
 
+    def sessions(self, *, limit=50, cancel=None):
+        limit = max(1, min(int(limit), 200))
+        def select(connection):
+            if connection is None:
+                return []
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'").fetchone():
+                return []
+            has_sessions = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone()
+            if has_sessions:
+                rows = connection.execute("""
+                    SELECT r.session AS session,
+                           COALESCE(s.started, MIN(r.created)) AS started,
+                           COALESCE(s.version, '') AS version,
+                           COALESCE(s.commit_id, '') AS commit_id,
+                           COUNT(*) AS count,
+                           MAX(r.seq) AS last_seq
+                    FROM records r
+                    LEFT JOIN sessions s ON s.session = r.session
+                    GROUP BY r.session
+                    ORDER BY last_seq DESC
+                    LIMIT ?
+                """, (limit,))
+            else:
+                rows = connection.execute("""
+                    SELECT session, MIN(created) AS started, '' AS version, '' AS commit_id,
+                           COUNT(*) AS count, MAX(seq) AS last_seq
+                    FROM records
+                    GROUP BY session
+                    ORDER BY last_seq DESC
+                    LIMIT ?
+                """, (limit,))
+            return [dict(row) for row in rows]
+        return self._read(select, cancel)
+
     def detail(self, record_id, *, cancel=None):
         def select(connection):
             if connection is None:
@@ -311,6 +349,13 @@ class MessageHistory:
             result["context"] = json.loads(result["context"]) if result["context"] else None
             result["events"] = [dict(event) for event in connection.execute(
                 "SELECT time, status, note FROM events WHERE record_id=? ORDER BY seq", (record_id,))]
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safety_events'").fetchone():
+                result["safety_events"] = [
+                    self._normalize_safety_row(item) for item in connection.execute(
+                        "SELECT * FROM safety_events WHERE record_id=? ORDER BY seq", (record_id,))
+                ]
+            else:
+                result["safety_events"] = []
             return result
         return self._read(select, cancel)
 

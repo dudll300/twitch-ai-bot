@@ -12,7 +12,7 @@ from PySide6.QtGui import QWheelEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QListWidgetItem, QAbstractItemView, QMessageBox
 import gui
-from studio_artwork import OrbitHeader, PageTransition
+from studio_artwork import OrbitHeader
 from ui_widgets import ScrollListWidget, ScrollPlainTextEdit, Disclosure
 
 
@@ -57,6 +57,13 @@ def check_pixels(app):
     assert values == sorted(values) and len(set(values)) > 8, values
     assert bar.value() == 72 and rows.visualItemRect(rows.item(0)).top() == -72
     assert rows.currentRow() == 0, "Wheel input selected a different message"
+    bar.setValue(0)
+    wheel(rows)
+    for frame in range(16, 257, 16):
+        if stopped(rows._wheel_scroll.motion):
+            break
+        rows._wheel_scroll.motion.setCurrentTime(frame)
+    assert stopped(rows._wheel_scroll.motion) and bar.value() == 72
     wheel(rows)
     QTest.qWait(40)
     before, velocity = bar.value(), rows._wheel_scroll.motion._velocity[:]
@@ -174,8 +181,7 @@ def check_window(app):
                     for view in (window.dashboard.conversation, window.history_page.entries, window.safety_page.decisions,
                                  window.profiles_editor.list, window.testing_page.models):
                         assert view.verticalScrollMode() == QAbstractItemView.ScrollPerPixel
-                    # Programmatic/keyboard reveals must also cancel an old
-                    # composited frame; otherwise live content moves behind it.
+                    # The native reveal must respond immediately after navigation.
                     window.animations_control.setChecked(False)
                     window._navigate(gui.PAGE_ACTIVITY)
                     app.processEvents()
@@ -183,7 +189,10 @@ def check_window(app):
                     window._navigate(gui.PAGE_BEHAVIOR)
                     target = targets[0]
                     target.button.setChecked(True)
-                    assert not window._transition.isVisible()
+                    assert target.content.isVisible() and not stopped(target._reveal_motion)
+                    phase = header._star_phase
+                    QTest.qWait(80)
+                    assert not header._twinkle_timer.isActive() and header._star_phase == phase
                     wait_for(lambda: stopped(target._reveal_motion), "Opening did not settle")
                     # Freeze drift, stars and satellite: the light must come
                     # from the horizon/ring itself, including without hover.
@@ -196,6 +205,8 @@ def check_window(app):
                         bright = header.grab().toImage()
                     assert dim != bright, "The orbit itself has no visible light pulse"
                     header.sync_star_motion()
+            wait_for(header._twinkle_timer.isActive, "Orbit did not resume")
+            assert 40 <= header._twinkle_timer.interval() <= 45
             before = header._star_phase
             QTest.qWait(100)
             assert header._star_phase > before and header._twinkle_timer.isActive()

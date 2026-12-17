@@ -1,6 +1,6 @@
 """Semantic theme tokens for the Windows studio and native Qt controls."""
 from PySide6.QtGui import QColor, QPalette, QFont, QFontDatabase
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QObject, QEvent
 from PySide6.QtWidgets import QWidget
 from paths import resource_path
 from functools import lru_cache
@@ -146,6 +146,29 @@ def load_fonts(app):
     app.setFont(font)
 
 
+class _ThemeRefresh(QObject):
+    """Rebuild cached palette brushes in parent order, before the next paint."""
+    def refresh(self, widget):
+        if widget.isHidden():
+            # Only watch the root of a hidden branch. Qt sends Show after
+            # layout and before the first paint, even for nested native tabs.
+            widget.installEventFilter(self)
+            return
+        widget.removeEventFilter(self)
+        if widget.testAttribute(Qt.WA_WState_Polished):
+            style = widget.style()
+            style.unpolish(widget)
+            style.polish(widget)
+            QWidget.update(widget)  # Item views overload update(index).
+        for child in widget.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+            self.refresh(child)
+
+    def eventFilter(self, watched, event):
+        if QEvent.type(event) == QEvent.Show:
+            self.refresh(watched)
+        return False
+
+
 def apply_theme(app, theme):
     load_fonts(app)
     p = PALETTES[theme]
@@ -170,21 +193,11 @@ def apply_theme(app, theme):
     if app.styleSheet() != STYLE:
         app.setStyleSheet(STYLE)
     else:
-        # Qt caches palette() brushes at polish time. Refresh them in parent
-        # order without rebuilding the application's entire selector tree.
-        def depth(widget):
-            level = 0
-            parent = widget.parentWidget()
-            while parent is not None:
-                level += 1
-                parent = parent.parentWidget()
-            return level
-        for widget in sorted(app.allWidgets(), key=depth):
-            if widget.testAttribute(Qt.WA_WState_Polished):
-                widget.style().unpolish(widget)
-                widget.style().polish(widget)
-                # Item views overload update(index); call QWidget's overload.
-                QWidget.update(widget)
+        if not hasattr(app, "_studio_theme_refresh"):
+            app._studio_theme_refresh = _ThemeRefresh(app)
+        for window in app.topLevelWidgets():
+            if window.parentWidget() is None:
+                app._studio_theme_refresh.refresh(window)
 
 
 STYLE = stylesheet()

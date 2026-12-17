@@ -138,6 +138,136 @@ class RuntimeTests(unittest.TestCase):
             (root / "ui-state.json").write_text("[]")
             self.assertEqual(load_ui_state(root)["theme"], "dark")
 
+    def test_autonomous_telemetry_is_safe_typed_and_deduplicated(self):
+        lines = []
+        emitter = UiEventEmitter("session", lines.append, secrets=("secret-key",))
+        emitter.emit("lifecycle", state="starting")
+        emitter.emit("autonomous", enabled=True, mode="preview", requests_used=3, requests_limit=30,
+                     replies_used=1, replies_limit=8, last_status="silent",
+                     last_reason="no_reason", text="Private chat text", api_key="secret-key")
+        emitter.emit("autonomous", enabled=True, mode="preview", requests_used=3, requests_limit=30,
+                     replies_used=1, replies_limit=8, last_status="silent", last_reason="no_reason")
+        self.assertEqual(len(lines), 2)
+        self.assertNotIn("Private chat text", lines[1])
+        self.assertNotIn("secret-key", lines[1])
+        emitter.emit("autonomous", enabled=True, mode="publish", requests_used=4, requests_limit=30,
+                     replies_used=2, replies_limit=8, last_status="error",
+                     last_reason="Free form provider error text with secret-key")
+        self.assertEqual(len(lines), 3)
+        self.assertNotIn("Free form", lines[2])
+        self.assertNotIn("secret-key", lines[2])
+        state = RuntimeState()
+        for line in lines:
+            self.assertTrue(state.consume(line))
+        self.assertTrue(state.auto_known)
+        self.assertTrue(state.auto_enabled)
+        self.assertEqual(state.auto_mode, "publish")
+        self.assertEqual((state.auto_requests_used, state.auto_requests_limit), (4, 30))
+        self.assertEqual((state.auto_replies_used, state.auto_replies_limit), (2, 8))
+        self.assertEqual(state.auto_last_status, "error")
+        self.assertEqual(state.auto_last_reason, "")
+        # Strict type checks reject bool-as-int or negative counts.
+        bad_bool = lines[2].replace('"requests_used": 4', '"requests_used": true').replace('"seq": 3', '"seq": 4')
+        bad_neg = lines[2].replace('"requests_used": 4', '"requests_used": -1').replace('"seq": 3', '"seq": 5')
+        self.assertFalse(state.consume(bad_bool))
+        self.assertFalse(state.consume(bad_neg))
+
+    def test_history_sessions_and_detail_safety_events_support_current_and_legacy_dbs(self):
+        import sqlite3
+        from safety import SafetyReview
+        with tempfile.TemporaryDirectory() as directory:
+            first = MessageHistory(directory, clock=lambda: 1000.0)
+            rec1 = first.add("autonomous", "preview", viewer="alice", answer="Привет!")
+            first.safety_event("preview", SafetyReview("allowed", "", ("creative_card",),
+                stage="review_response", ai_attempted=True, model="demo/model", seconds=1.25,
+                http_attempts=(1, 1, 1), twitch_attempted=False,
+                context_metadata=(("selector_ms", 420), ("generator_ms", 610), ("creative_used", 1))),
+                record_id=rec1)
+            second = MessageHistory(directory, clock=lambda: 2000.0)
+            rec2 = second.add("reward", "sent", viewer="bob", question="Как дела?", answer="Отлично!", sent_text="@bob Отлично!")
+            sessions = second.sessions()
+            self.assertEqual([item["session"] for item in sessions], [second.session, first.session])
+            self.assertTrue(all(item["version"] for item in sessions))
+            self.assertEqual([item["count"] for item in sessions], [1, 1])
+            detail1 = second.detail(rec1)
+            self.assertEqual(len(detail1["safety_events"]), 1)
+            ev = detail1["safety_events"][0]
+            self.assertEqual(ev["http_attempts"], (1, 1, 1))
+            self.assertFalse(ev["twitch_attempted"])
+            self.assertEqual(ev["context_metadata"]["selector_ms"], 420)
+            self.assertEqual(second.detail(rec2)["safety_events"], [])
+
+        # Legacy DB without sessions or safety_events tables still reads cleanly.
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "message-history.sqlite3"
+            conn = sqlite3.connect(db)
+            conn.executescript("""
+                CREATE TABLE records (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                    session TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+                    kind TEXT NOT NULL, status TEXT NOT NULL,
+                    channel TEXT NOT NULL DEFAULT '', viewer TEXT NOT NULL DEFAULT '',
+                    viewer_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+                    question TEXT NOT NULL DEFAULT '', answer TEXT NOT NULL DEFAULT '',
+                    sent_text TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT '',
+                    context TEXT, search TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, record_id TEXT NOT NULL,
+                    time REAL NOT NULL, status TEXT NOT NULL, note TEXT NOT NULL DEFAULT ''
+                );
+            """)
+            conn.execute("INSERT INTO records(id,session,created,updated,kind,status,answer,search) VALUES ('r1','old-sess',500.0,500.0,'reward','sent','Hi','hi')")
+            conn.commit()
+            conn.close()
+            store = MessageHistory(directory)
+            sessions = store.sessions()
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual((sessions[0]["session"], sessions[0]["version"], sessions[0]["count"]), ("old-sess", "", 1))
+            detail = store.detail("r1")
+            self.assertEqual(detail["safety_events"], [])
+
+    def test_autonomous_refresh_safety_and_emit_status(self):
+        from autonomous import Autonomous
+        from safety_settings import PolicyStore, SafetySettings
+        lines = []
+        emitter = UiEventEmitter("sess", lines.append)
+        install_ui_events(emitter)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                emitter.emit("lifecycle", state="starting")
+                auto = Autonomous({"TWITCH_CHANNEL": "demo", "AI_MODEL": "m"}, root)
+                auto.emit_status()
+                auto.refresh_safety()
+                store = PolicyStore(root)
+                applied = store.apply(SafetySettings(review_timeout_seconds=11))
+                auto.refresh_safety()
+                state = RuntimeState()
+                for line in lines:
+                    state.consume(line)
+                self.assertEqual(state.settings.get("safety"), revision_id(applied.version))
+                self.assertTrue(state.auto_known)
+                self.assertEqual(state.auto_requests_limit, auto.settings.request_hourly_limit)
+        finally:
+            install_ui_events(None)
+
+    def test_answers_caption_russian_pluralization(self):
+        try:
+            from studio_artwork import _answers_caption
+        except ImportError:
+            self.skipTest("PySide6 unavailable in this Python environment")
+        cases = {
+            0: "ответов за эфир", 1: "ответ за эфир", 2: "ответа за эфир",
+            4: "ответа за эфир", 5: "ответов за эфир", 11: "ответов за эфир",
+            12: "ответов за эфир", 14: "ответов за эфир", 21: "ответ за эфир",
+            22: "ответа за эфир", 25: "ответов за эфир", 111: "ответов за эфир",
+            121: "ответ за эфир",
+        }
+        for count, expected in cases.items():
+            self.assertEqual(_answers_caption(count), expected, count)
+
 
 if __name__ == "__main__":
     unittest.main()

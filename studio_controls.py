@@ -3,9 +3,14 @@ from math import exp
 from PySide6.QtCore import Qt, QRectF, QSize, QPointF, QAbstractAnimation, QPoint, QObject
 from PySide6.QtGui import QColor, QPainter, QPen, QPainterPath
 from PySide6.QtWidgets import (QApplication, QAbstractSpinBox, QCheckBox, QScrollBar, QScrollArea,
-    QSpinBox, QStyle, QStyleOptionSlider, QStyleOptionSpinBox, QTabBar, QTabWidget, QStackedWidget,
+    QSpinBox, QStyle, QStyleOptionSlider, QStyleOptionSpinBox, QTabBar, QTabWidget,
     )
-from studio_motion import SpringMotion
+from studio_motion import SpringMotion, enabled, pause_background
+
+# A critically damped 72 px tick reaches the last half pixel in ~225 ms.
+WHEEL_STEP = 72
+SCROLL_FREQUENCY = 31
+SCROLL_TOLERANCE = .5
 
 
 def colors():
@@ -98,7 +103,7 @@ class PixelScrollController(QObject):
         super().__init__(view)
         self.view, self._setting = view, False
         self.motion = SpringMotion(self, float(view.verticalScrollBar().value()), self._advance,
-                                   frequency=22, tolerance=.25)
+                                   frequency=SCROLL_FREQUENCY, tolerance=SCROLL_TOLERANCE)
         bar = view.verticalScrollBar()
         bar.valueChanged.connect(self._external_scroll)
         bar.sliderPressed.connect(self.stop)
@@ -114,6 +119,7 @@ class PixelScrollController(QObject):
             self._setting = False
 
     def _external_scroll(self, value):
+        pause_background(self.view)
         if not self._setting:
             self.motion.reset(float(value))
 
@@ -142,7 +148,7 @@ class PixelScrollController(QObject):
         else:
             running = self.motion.state() == QAbstractAnimation.Running
             origin = self.motion._target[0] if running else bar.value()
-            target = max(bar.minimum(), min(bar.maximum(), origin - angle / 120 * 72))
+            target = max(bar.minimum(), min(bar.maximum(), origin - angle / 120 * WHEEL_STEP))
             if not running:
                 self.motion.reset(float(bar.value()))
             elif (target - self.motion.value()) * self.motion._velocity[0] < 0:
@@ -180,6 +186,10 @@ class OrbitScrollArea(QScrollArea):
         self.stop_scroll()
         self._reveal_owner = widget
         self._reveal_anchor = widget.mapTo(self.viewport(), QPoint()).y()
+
+    def finish_reveal(self, widget):
+        if self._reveal_owner is widget:
+            self._reveal_owner = None
 
     def reveal_frame(self, widget, expanding):
         if self._reveal_owner is not widget or not widget.isVisible():
@@ -219,13 +229,13 @@ class OrbitScrollArea(QScrollArea):
         bar = self.verticalScrollBar()
         self._target = max(bar.minimum(), min(bar.maximum(), self._target))
         offset = self._position - self._target
-        decay = exp(-22 * elapsed)
-        impulse = self._velocity + 22 * offset
+        decay = exp(-SCROLL_FREQUENCY * elapsed)
+        impulse = self._velocity + SCROLL_FREQUENCY * offset
         self._position = self._target + (offset + impulse * elapsed) * decay
-        self._velocity = (self._velocity - 22 * impulse * elapsed) * decay
+        self._velocity = (self._velocity - SCROLL_FREQUENCY * impulse * elapsed) * decay
         self._position = max(bar.minimum(), min(bar.maximum(), self._position))
         self._step(self._position)
-        if abs(self._position - self._target) < .25 and abs(self._velocity) < 4:
+        if abs(self._position - self._target) < SCROLL_TOLERANCE and abs(self._velocity) < SCROLL_TOLERANCE * 30:
             self._step(self._target)
             self.stop_scroll()
 
@@ -238,15 +248,15 @@ class OrbitScrollArea(QScrollArea):
         self._reveal_owner = None
         pixel_delta = event.pixelDelta().y()
         stop_parent_scroll(self)
-        delta = pixel_delta or event.angleDelta().y() / 120 * 72
-        if not delta or event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier) or QApplication.instance().property("animations") is False:
+        delta = pixel_delta or event.angleDelta().y() / 120 * WHEEL_STEP
+        if not delta or event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier):
             super().wheelEvent(event)
             return
         bar = self.verticalScrollBar()
-        if pixel_delta:
+        if pixel_delta or not enabled():
             # Precision trackpads already supply their own motion curve.
             self.stop_scroll()
-            bar.setValue(round(bar.value() - pixel_delta))
+            bar.setValue(round(bar.value() - delta))
             event.accept()
             return
         running = self._scroll.state() == QAbstractAnimation.Running
@@ -268,13 +278,8 @@ class OrbitScrollArea(QScrollArea):
         super().keyPressEvent(event)
 
     def scrollContentsBy(self, dx, dy):
+        pause_background(self)
         super().scrollContentsBy(dx, dy)
-        if self._reveal_owner is not None:
-            # Native scroll-copy must not retain the previous translucent panel
-            # edges while layout and the reveal's scroll anchor move together.
-            self.viewport().update()
-            if self.widget() is not None:
-                self.widget().update()
 
 
 class NumberInput(QSpinBox):
@@ -382,6 +387,7 @@ class OrbitTabBar(QTabBar):
         self.currentChanged.connect(self._select)
 
     def _advance(self, rect):
+        pause_background(self)
         self._indicator = QRectF(*rect)
         self.update()
 
@@ -429,63 +435,7 @@ class OrbitTabBar(QTabBar):
 
 
 class StudioTabs(QTabWidget):
+    """The indicator moves independently of Qt's native page switch."""
     def __init__(self, *args):
         super().__init__(*args)
-        self._last_page = -1
-        self._page_transition = None
-        self._prepared_frame = None
-        bar = OrbitTabBar(self)
-        # Connect before QTabWidget connects its native page-changing slot.
-        # The current stack still contains the outgoing page at this point.
-        bar.currentChanged.connect(self._prepare_transition)
-        self.setTabBar(bar)
-        self.currentChanged.connect(self._transition_page)
-
-    def _prepare_transition(self, index):
-        self._prepared_frame = None
-        if self._last_page < 0 or index == self._last_page or not self.isVisible() or QApplication.instance().property("animations") is False:
-            return
-        from studio_artwork import PageTransition
-        if self._page_transition is None:
-            self._page_transition = PageTransition(self.findChild(QStackedWidget), kind="tabs")
-        self._prepared_frame = self._page_transition.snapshot()
-
-    def _transition_page(self, index):
-        previous, self._last_page = self._last_page, index
-        frame, self._prepared_frame = self._prepared_frame, None
-        if previous < 0 or previous == index or not self.isVisible() or QApplication.instance().property("animations") is False:
-            return
-        from studio_artwork import PageTransition
-        if self._page_transition is None:
-            self._page_transition = PageTransition(self.findChild(QStackedWidget), kind="tabs")
-        if previous < self.count():
-            if frame is None:
-                frame = self._page_transition.snapshot() if self._page_transition.isVisible() else self.widget(previous).grab()
-            self._page_transition.start(frame, 1 if index > previous else -1)
-
-
-class StudioStack(QStackedWidget):
-    """The same directional transition as StudioTabs, captured before mutation."""
-    def __init__(self, *args):
-        super().__init__(*args)
-        self._page_transition = None
-
-    def setCurrentIndex(self, index):
-        if index != self.currentIndex():
-            self.switch(index)
-
-    def switch(self, index, prepare=None, *, direction=None):
-        if not 0 <= index < self.count():
-            return
-        direction = direction if direction is not None else (1 if index >= self.currentIndex() else -1)
-        def apply():
-            if prepare is not None:
-                prepare()
-            QStackedWidget.setCurrentIndex(self, index)
-        if not self.isVisible() or QApplication.instance().property("animations") is False:
-            apply()
-            return
-        if self._page_transition is None:
-            from studio_artwork import PageTransition
-            self._page_transition = PageTransition(self, kind="tabs")
-        self._page_transition.change(apply, direction)
+        self.setTabBar(OrbitTabBar(self))

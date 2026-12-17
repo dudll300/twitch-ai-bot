@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLineEdit,
 
 from ai_client import redact_secret
 from configuration import normalize
-from testing import Model, test_model
+from testing import Model, Result, test_model
 from model_catalog_gui import catalog_worker
 from safety_gui import DiagnosticPanel
 from safety_settings import PolicyStore
@@ -27,7 +27,11 @@ def comparison_worker(snapshot, pending, output, cancel):
             return
         if cancel.is_set():
             return
-        result = test_model(snapshot, model, cancelled=cancel.is_set)
+        try:
+            result = test_model(snapshot, model, cancelled=cancel.is_set)
+        except Exception:
+            # A failed worker must still complete its slot in the comparison.
+            result = Result(model, 0, error="Не удалось завершить проверку модели.")
         if not cancel.is_set():
             output.put(("result", result))
 
@@ -35,7 +39,6 @@ def comparison_worker(snapshot, pending, output, cancel):
 from ui_widgets import StudioButton as QPushButton
 from ui_widgets import SegmentedControl, ResponsiveColumns
 from studio_rows import ModelChoiceDelegate
-from studio_controls import StudioStack
 
 class TestingPage(QWidget):
     def __init__(self, get_credentials, get_snapshot, get_profiles, *, safety_store=None, get_answer_model=lambda: '', get_diagnostic_model=None):
@@ -77,15 +80,15 @@ class TestingPage(QWidget):
         self.answer_model.setInsertPolicy(NoWheelComboBox.NoInsert)
         self.answer_model.setAccessibleName("Модель для пробного ответа")
         self.answer_model.setToolTip("Выберите модель из каталога или введите её точный ID")
-        self.answer_model.addItem(self.get_answer_model(), "")
+        self._answer_choices = None
+        self._viewer_choices = ()
         self.load_models_button = QPushButton("Загрузить модели")
         self.load_models_button.clicked.connect(self.refresh_catalog)
         model_row = QHBoxLayout()
-        model_row.addWidget(field("Модель для пробного ответа", self.answer_model,
-                                  "Можно выбрать из каталога или ввести ID вручную."), 1)
-        model_row.addWidget(self.load_models_button, 0, Qt.AlignVCenter)
+        model_row.addWidget(field("Модель для пробного ответа", self.answer_model), 1)
+        model_row.addWidget(self.load_models_button, 0, Qt.AlignBottom)
         request_layout.addLayout(model_row)
-        self.model_hint = label("Для сравнения нескольких моделей раскройте каталог ниже.", "muted", True)
+        self.model_hint = label("Выберите из каталога, введите ID или раскройте сравнение нескольких моделей ниже.", "muted", True)
         request_layout.addWidget(self.model_hint)
         self.case_combo = NoWheelComboBox()
         self.case_combo.addItem("Свой вопрос", None)
@@ -105,20 +108,6 @@ class TestingPage(QWidget):
         request_layout.addWidget(self.question)
         self.case_combo.currentIndexChanged.connect(self._select_case)
         self.question.textChanged.connect(self._case_expectation)
-        self.sender = NoWheelComboBox()
-        for title, mode in (("Обычный зритель", "viewer"), ("Зритель из профилей", "profile"),
-                            ("Владелец канала · имитация роли", "owner")):
-            self.sender.addItem(title, mode)
-        request_layout.addWidget(field("Отправитель", self.sender))
-        self.viewer = NoWheelComboBox()
-        self.viewer.setAccessibleName("Выбор профиля для теста")
-        request_layout.addWidget(self.viewer)
-        self.login = QLineEdit()
-        self.login.setPlaceholderText("Пробный логин · можно оставить пустым")
-        self.login.setAccessibleName("Пробный логин")
-        request_layout.addWidget(self.login)
-        self.sender.setToolTip("Владелец канала — имитация роли. Тест использует текущие черновики профилей; другого зрителя можно упомянуть в вопросе.")
-        request_layout.addStretch()
         self.run_button = QPushButton("Получить ответы")
         self.run_button.setObjectName("primary")
         self.run_button.clicked.connect(self.start_test)
@@ -126,11 +115,32 @@ class TestingPage(QWidget):
         self.cancel_button.clicked.connect(self.cancel_operation)
         self.cancel_button.hide()
         action_row = QHBoxLayout()
-        action_row.addWidget(self.run_button, 1)
+        action_row.addWidget(self.run_button)
         action_row.addWidget(self.cancel_button)
+        action_row.addStretch(1)
         request_layout.addLayout(action_row)
         self.status = label("", "muted", True)
         request_layout.addWidget(self.status)
+        self.sender = NoWheelComboBox()
+        for title, mode in (("Обычный зритель", "viewer"), ("Зритель из профилей", "profile"),
+                            ("Владелец канала · имитация роли", "owner")):
+            self.sender.addItem(title, mode)
+        self.viewer = NoWheelComboBox()
+        self.viewer.setAccessibleName("Выбор профиля для теста")
+        self.login = QLineEdit()
+        self.login.setPlaceholderText("Пробный логин · можно оставить пустым")
+        self.login.setAccessibleName("Пробный логин")
+        self.sender.setToolTip("Владелец канала — имитация роли. Тест использует текущие черновики профилей; другого зрителя можно упомянуть в вопросе.")
+        sender_panel = QWidget()
+        sender_layout = QVBoxLayout(sender_panel)
+        sender_layout.setContentsMargins(0, 0, 0, 0)
+        sender_layout.setSpacing(10)
+        sender_layout.addWidget(field("Отправитель", self.sender))
+        sender_layout.addWidget(self.viewer)
+        sender_layout.addWidget(self.login)
+        self.sender_disclosure = Disclosure("Параметры отправителя", sender_panel)
+        request_layout.addWidget(self.sender_disclosure)
+        request_layout.addStretch()
 
         models, models_layout = card("Каталог моделей", "Выберите несколько моделей для сравнения")
         tools = QHBoxLayout()
@@ -192,7 +202,7 @@ class TestingPage(QWidget):
         self.mode.addItem('Проверка точного текста')
         self.mode.setAccessibleName('Режим тестирования')
         outer.addWidget(SegmentedControl(self.mode))
-        self.modes = StudioStack()
+        self.modes = QStackedWidget()
         comparison = QWidget()
         comparison_layout = QVBoxLayout(comparison)
         comparison_layout.setContentsMargins(0, 0, 0, 0)
@@ -201,12 +211,6 @@ class TestingPage(QWidget):
         self.diagnostic = DiagnosticPanel(safety_store or PolicyStore(data_dir()), get_credentials, get_diagnostic_model or get_answer_model)
         self.modes.addWidget(self.diagnostic)
         outer.addWidget(self.modes, 1)
-        request_layout.removeItem(action_row)
-        action_row.setStretch(0, 0)
-        action_row.addStretch(1)
-        comparison_layout.addLayout(action_row)
-        request_layout.removeWidget(self.status)
-        comparison_layout.addWidget(self.status)
         self.mode.currentIndexChanged.connect(self._mode_changed)
         # Provider errors and IDs are always plain text, never HTML.
         for widget in (self.status, self.catalog_status):
@@ -217,15 +221,17 @@ class TestingPage(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(60)
         self._timer.timeout.connect(self._poll)
-        self._timer.start()
 
     def refresh_profiles(self):
         self._sync_answer_models()
+        choices = tuple((row["login"].strip() or "ID " + row["user_id"].strip())
+                        + (" · отключён" if not row["enabled"] else "") for row in self.get_profiles())
+        if choices == self._viewer_choices:
+            return
+        self._viewer_choices = choices
         previous = self.viewer.currentData()
         self.viewer.clear()
-        for index, row in enumerate(self.get_profiles()):
-            name = row["login"].strip() or "ID " + row["user_id"].strip()
-            caption = name + (" · отключён" if not row["enabled"] else "")
+        for index, caption in enumerate(choices):
             self.viewer.addItem(caption, index)
         selected = self.viewer.findData(previous)
         if selected >= 0:
@@ -237,6 +243,7 @@ class TestingPage(QWidget):
         self.refresh_profiles()
         self.sender.setCurrentIndex(self.sender.findData("profile"))
         self.viewer.setCurrentIndex(self.viewer.findData(index))
+        self.sender_disclosure.button.setChecked(True)
 
     def open_for_prompt(self, prompt=None):
         self.mode.setCurrentIndex(0)
@@ -270,31 +277,59 @@ class TestingPage(QWidget):
         self.login.setVisible(mode == "viewer")
 
     def invalidate_catalog(self, *_):
-        self.catalog = ()
+        if self._closed:
+            return
+        if self._catalog_busy:
+            self._cancel_operation()
         self._catalog_auth = None
-        self.models.clear()
-        self._sync_answer_models()
+        self._replace_catalog(())
         self.catalog_status.setText("Параметры API изменились. Обновите каталог для текущего ключа.")
-        self._selection_count()
+
+    def _replace_catalog(self, models):
+        models = tuple(models)
+        # Manual comparison rows are separate from the provider's catalog.
+        if self.catalog != models or self.models.count() != len(models):
+            selected = set(self.selected_models())
+            self.models.setUpdatesEnabled(False)
+            blocked = self.models.blockSignals(True)
+            try:
+                self.models.clear()
+                self.catalog = models
+                for model in models:
+                    self._add_model(model, checked=model.id in selected)
+                self._filter_models()
+            finally:
+                self.models.blockSignals(blocked)
+                self.models.setUpdatesEnabled(True)
+            self._selection_count()
+        self._sync_answer_models()
 
     def selected_models(self):
         return [self.models.item(i).data(Qt.UserRole) for i in range(self.models.count())
                 if self.models.item(i).checkState() == Qt.Checked]
 
     def _sync_answer_models(self):
+        default = self.get_answer_model()
+        if self._answer_choices == (default, self.catalog):
+            return
         use_default = self.answer_model.currentIndex() == 0 and self.answer_model.currentText() == self.answer_model.itemText(0)
         previous = self.answer_model.currentText()
-        self.answer_model.blockSignals(True)
-        self.answer_model.clear()
-        self.answer_model.addItem(self.get_answer_model(), "")
-        for model in self.catalog:
-            self.answer_model.addItem(model.id, model.id)
-            if model.available is False:
-                self.answer_model.model().item(self.answer_model.count() - 1).setEnabled(False)
-        if not use_default and previous:
-            self.answer_model.setCurrentText(previous)
-        self.answer_model.lineEdit().setCursorPosition(0)
-        self.answer_model.blockSignals(False)
+        self.answer_model.setUpdatesEnabled(False)
+        blocked = self.answer_model.blockSignals(True)
+        try:
+            self.answer_model.clear()
+            self.answer_model.addItem(default, "")
+            for model in self.catalog:
+                self.answer_model.addItem(model.id, model.id)
+                if model.available is False:
+                    self.answer_model.model().item(self.answer_model.count() - 1).setEnabled(False)
+            if not use_default and previous:
+                self.answer_model.setCurrentText(previous)
+            self.answer_model.lineEdit().setCursorPosition(0)
+            self._answer_choices = (default, self.catalog)
+        finally:
+            self.answer_model.blockSignals(blocked)
+            self.answer_model.setUpdatesEnabled(True)
 
     def _test_models(self):
         selected = self.selected_models()
@@ -352,8 +387,10 @@ class TestingPage(QWidget):
                                 if selected else "Для сравнения нескольких моделей раскройте каталог ниже.")
         self.answer_model.setEnabled(not selected and not self._testing_busy and not self._catalog_busy)
         if hasattr(self, "catalog_disclosure"):
-            self.catalog_disclosure.title = "Модели: " + ", ".join(self.selected_models()) if self.selected_models() else "Модель ответов · выбрать другие"
-            self.catalog_disclosure.set_expanded(self.catalog_disclosure.button.isChecked())
+            title = "Модели: " + ", ".join(selected) if selected else "Модель ответов · выбрать другие"
+            self.catalog_disclosure.title = title
+            self.catalog_disclosure.button.setText(title)
+            self.catalog_disclosure.button.setAccessibleName(title)
 
     def reset_selection(self):
         if self._testing_busy or self._catalog_busy or self._closed:
@@ -367,6 +404,10 @@ class TestingPage(QWidget):
 
     def _set_busy(self):
         busy = self._testing_busy or self._catalog_busy
+        if busy:
+            self._timer.start()
+        else:
+            self._timer.stop()
         for widget in (self.run_button, self.refresh_button, self.load_models_button, self.add_button, self.reset_button, self.manual,
                        self.models, self.sender, self.viewer, self.login, self.question,
                        self.case_combo, self.restore_prompt_button):
@@ -455,15 +496,8 @@ class TestingPage(QWidget):
                 if current != auth:
                     self.invalidate_catalog()
                     continue
-                selected = set(self.selected_models())
-                self.models.clear()
-                self.catalog = models
                 self._catalog_auth = auth
-                for model in models:
-                    self._add_model(model, checked=model.id in selected)
-                self._sync_answer_models()
-                self._filter_models()
-                self._selection_count()
+                self._replace_catalog(models)
                 self.catalog_status.setText((error + " Можно ввести ID вручную.") if error else
                     f"Моделей в каталоге: {len(models)}. Без отметки — доступность проверяется при запросе.")
             elif event[0] == "result":
@@ -480,15 +514,10 @@ class TestingPage(QWidget):
                     self._set_busy()
 
     def cancel_operation(self):
-        self._cancel.set()
-        self._cancel = Event()
-        self._events = Queue()
-        self._testing_busy = self._catalog_busy = False
-        self._remaining = 0
-        self._set_busy()
+        self._cancel_operation()
         self.status.setText("Операция отменена. Поздние результаты не будут показаны.")
 
-    def _mode_changed(self, index):
+    def _cancel_operation(self):
         self._cancel.set()
         self._cancel = Event()
         # Old workers retain their old queue; late results cannot enter a new run.
@@ -496,6 +525,9 @@ class TestingPage(QWidget):
         self._testing_busy = self._catalog_busy = False
         self._remaining = 0
         self._set_busy()
+
+    def _mode_changed(self, index):
+        self._cancel_operation()
         self.diagnostic.invalidate()
         self.modes.setCurrentIndex(index)
         self.run_button.setVisible(index == 0)
@@ -507,6 +539,8 @@ class TestingPage(QWidget):
     def shutdown(self):
         self.diagnostic.shutdown()
         self._closed = True
+        self._testing_busy = self._catalog_busy = False
+        self._remaining = 0
         self._cancel.set()
         self._timer.stop()
         # Running HTTP calls finish on daemon threads; they only retain plain data.

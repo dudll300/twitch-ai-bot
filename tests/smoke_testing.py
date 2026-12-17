@@ -89,9 +89,16 @@ def main():
             return response({"data": [{"id": "exact/a"}, {"id": "exact/b"},
                                       {"id": "not-allowed", "available": False}, {"id": "extra/c"}]})
         with patch.object(testing.urllib.request, "urlopen", side_effect=catalog):
+            assert not page._timer.isActive()
             page.refresh_button.click()
+            assert page._timer.isActive()
             assert page._catalog_busy and not page.run_button.isEnabled()
             wait_for(lambda: not page._catalog_busy)
+            assert not page._timer.isActive()
+            first = page.models.item(0)
+            page.refresh_button.click()
+            wait_for(lambda: not page._catalog_busy)
+            assert page.models.item(0) is first
         assert page.models.count() == 4
         denied = next(page.models.item(i) for i in range(4) if page.models.item(i).data(Qt.UserRole) == "not-allowed")
         assert "недоступна" in denied.text()
@@ -133,6 +140,9 @@ def main():
                 page.run_button.click()
                 wait_for(lambda: len(captured) == 2)
                 assert page._testing_busy and not page.run_button.isEnabled()
+                window._navigate(gui.PAGE_BEHAVIOR)
+                assert page._timer.isActive() and page._testing_busy
+                window._navigate(gui.PAGE_TESTING)
                 assert not page.reset_button.isEnabled()
                 page.reset_selection()
                 assert page.selected_models() == ["exact/a", "exact/b"]
@@ -148,6 +158,7 @@ def main():
                 assert messages[-1]["content"].endswith("Один вопрос для обеих моделей")
                 release.set()
                 wait_for(lambda: not page._testing_busy)
+                assert not page._timer.isActive()
                 start.assert_not_called()
                 save.assert_not_called()
             finally:
@@ -265,6 +276,7 @@ def main():
             page.refresh_button.click()
             wait_for(lambda: not page._catalog_busy)
         assert "таймаут" in page.catalog_status.text()
+        assert not page._timer.isActive()
         assert page.manual.isEnabled()
         page.manual.setText("manual/exact-id")
         page.add_button.click()
