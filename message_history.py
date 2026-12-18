@@ -175,7 +175,8 @@ class MessageHistory:
                                  if key in {'new_messages', 'candidates', 'backoff', 'ttl_skips', 'quota_skips'}
                                  and type(value) is int and value >= 0})
                 metadata.update({key: min(value, 2_147_483_647) for key, value in review.context_metadata
-                                 if key in {'selector_ms', 'generator_ms', 'review_ms', 'ttl_left_ms', 'http_timeout_ms'}
+                                 if key in {'selector_ms', 'generator_ms', 'review_ms', 'ttl_left_ms',
+                                            'http_timeout_ms', 'basis_age_ms'}
                                  and type(value) is int and value >= 0})
                 metadata.update({key: value for key, value in review.context_metadata
                                  if key == 'creative_used' and type(value) is int and value in (0, 1)})

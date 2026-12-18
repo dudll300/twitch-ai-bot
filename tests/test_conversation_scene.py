@@ -52,6 +52,32 @@ class ConversationSceneTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNotNone(PERSONAL.search(text))
 
+    def test_personal_criticism_does_not_make_an_observer_the_recipient(self):
+        for prefix in ('', '@host ', '@friend ', '@helper '):
+            rows = [row(1, prefix + 'ты какой-то хейтер')]
+            for reply in ('Хейтер? Скорее просто честная, но с языком без фильтра.',
+                          'Я не хейтер, я просто говорю правду.', 'Я просто честная!'):
+                with self.subTest(prefix=prefix, reply=reply):
+                    decision, _ = self.run_scene(rows, text=reply)
+                    self.assertEqual(decision.action, 'reply' if prefix == '@helper ' else 'silent')
+        for reply in ('Я думаю, критика игры и хейт — разные вещи.', 'Согласна, баланс спорный.',
+                      'Она скорее просто честная насчёт баланса.', 'Мне кажется, она просто шутит.'):
+            decision, _ = self.run_scene([row(1, 'Ты хейтер, но баланс и правда спорный')], text=reply)
+            self.assertEqual(decision.action, 'reply')
+
+    def test_subjectless_past_question_is_not_a_fact_about_the_author(self):
+        for source in ('Только пришла?', 'Пришёл?', 'Уже зашли?', 'Начала?', 'Подключился?',
+                       'Вернулась?', 'Проснулись?', 'А ты уже вернулся?'):
+            with self.subTest(source=source):
+                self.assertIsNotNone(PERSONAL.search(source))
+        for source in ('Я только пришла', 'Она уже зашла?', 'Матч начался?', 'Вернулась домой.',
+                       'Только пришла посылка?', 'Вернулась она?', 'Начал он?'):
+            self.assertIsNone(PERSONAL.search(source))
+        decision, calls = self.run_scene([row(1, 'Только пришла?')],
+            text='Судя по «только пришла», ты и сама присоединилась недавно?')
+        self.assertEqual(decision.action, 'silent')
+        self.assertIn('Не отвечай за адресата', json.loads(calls[1][-1]['content'])['participation_plan']['intent'])
+
     def test_only_evidenced_speakers_own_a_quotation(self):
         for word in ("неделе вчера сегодня завтра утром вечером ночью тут там здесь мне тебе нам вам им "
                      "мы они люди все новостях чате стриме игре потом сначала").split():

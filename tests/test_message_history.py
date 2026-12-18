@@ -105,10 +105,11 @@ class StorageTests(unittest.TestCase):
 
     def test_numeric_timing_metadata_is_allowlisted_only_for_automatic_scenarios(self):
         valid = dict(selector_ms=14, generator_ms=72, review_ms=40, ttl_left_ms=27000,
-                     http_timeout_ms=8000, creative_used=1)
+                     http_timeout_ms=8000, basis_age_ms=3000, creative_used=1)
         review = SafetyReview("allowed", "PRIVATE_CANDIDATE", ("PRIVATE_CHAT",),
                               context_metadata=tuple(valid.items()) + (("PRIVATE_PROMPT", 1), ("review_ms", "PRIVATE_TEXT"),
-                                  ("generator_ms", -2), ("selector_ms", True), ("creative_used", 2)))
+                                  ("generator_ms", -2), ("selector_ms", True), ("creative_used", 2),
+                                  ("basis_age_ms", "PRIVATE_AGE"), ("basis_age_ms", True)))
         for scenario in ("autonomous", "preview", "reward"):
             self.store.safety_event(scenario, review)
             event = self.store.safety_recent()[0]

@@ -296,6 +296,16 @@ def _reply_sources(replies, channel):
                        user_id=source.get("user_id", ""), author=source.get("author", ""))
 
 
+def _selector_floor(ttl):
+    # Leave short user-defined windows alone. At normal TTLs reserve time for
+    # generation and review before spending the very first HTTP attempt.
+    return min(7, ttl // 3 + 1) if ttl >= 15 else 0
+
+
+def _age_ms(seconds):
+    return max(0, int(seconds * 1000))
+
+
 @dataclass
 class RequestWindow:
     deadline: float
@@ -687,8 +697,9 @@ class Autonomous:
                 raise RequestCancelled()
             if len(self.requests) >= self.settings.request_hourly_limit:
                 raise RequestCancelled(code='quota_exhausted')
-            considers_greeting = (request_trace is not None and request_trace.considers_greeting
-                                  and request_trace.stage == 'selector_request')
+            selecting = request_trace is not None and request_trace.stage == 'selector_request'
+            floor = _selector_floor(self.settings.reply_ttl_seconds) if selecting else 0
+            considers_greeting = selecting and request_trace.considers_greeting
             channel = (self.cfg.get('TWITCH_CHANNEL', '') if channel is None else channel).casefold()
             if considers_greeting and not self.greeting_ready(channel):
                 if not request_trace.has_non_greeting_opportunity:
@@ -698,7 +709,9 @@ class Autonomous:
                 request_trace.considers_greeting = False
                 considers_greeting = False
             remaining = window.remaining(self.clock(), self.monotonic_clock())
-            if remaining <= 0:
+            if selecting:
+                request_trace.metadata['basis_age_ms'] = _age_ms(self.settings.reply_ttl_seconds - remaining)
+            if remaining <= 0 or remaining < floor:
                 raise RequestCancelled(code='ttl_expired')
             if selected_plan is not None:
                 # Prompt preparation can outlive the selected opportunity. Keep
@@ -734,7 +747,9 @@ class Autonomous:
                 elif not self.safety_store.is_current(current_policy()):
                     code = 'policy_changed'
             remaining = window.remaining(self.clock(), self.monotonic_clock())
-            if not code and remaining <= 0:
+            if selecting:
+                request_trace.metadata['basis_age_ms'] = _age_ms(self.settings.reply_ttl_seconds - remaining)
+            if not code and (remaining <= 0 or remaining < floor):
                 code = 'ttl_expired'
             if code:
                 previous = requests[:-1]
@@ -757,13 +772,18 @@ class Autonomous:
             decision = Decision("reply", target=plan.target, basis=plan.basis, reason=plan.reason)
             if (cancel.is_set() or generation != self.generation
                     or window.remaining(self.clock(), self.monotonic_clock()) <= 0
-                    or set(plan.basis).intersection(self.consumed_ids)
-                    or not still_relevant(decision, messages, self.buffer.fresh(self.clock(), self.settings),
-                                          new_ids, self.clock(), self.settings,
-                                          observer_greeting=bool(request_trace and request_trace.observer_greeting))):
+                    or set(plan.basis).intersection(self.consumed_ids)):
                 raise RequestCancelled(code='ttl_expired' if window.remaining(self.clock(), self.monotonic_clock()) <= 0 else 'cancelled')
+            if not still_relevant(decision, messages, self.buffer.fresh(self.clock(), self.settings),
+                                  new_ids, self.clock(), self.settings,
+                                  observer_greeting=bool(request_trace and request_trace.observer_greeting)):
+                raise RequestCancelled(code='stale_context')
 
     async def finish_history(self, pending, status, *, decision=None, reason="", sent_text=""):
+        if decision and decision.basis:
+            times = [row["time"] for row in pending.messages if row["sequence"] in decision.basis]
+            if times:
+                pending.request_trace.metadata["basis_age_ms"] = _age_ms(self.clock() - max(times))
         if self.history_store is None:
             return
         ref = pending.history_ref
@@ -821,13 +841,15 @@ class Autonomous:
                 await asyncio.to_thread(self.history_store.safety_event,
                     "preview" if mode == "preview" else "autonomous", review, record_id=record_id)
 
-    async def record_selector_skip(self, reason, expired=0):
+    async def record_selector_skip(self, reason, expired=0, *, basis_age_ms=None):
         if self.history_store is None:
             return
+        metadata = dict(ttl_skips=expired, quota_skips=self.quota_skips, backoff=self.consecutive_silents, candidates=0)
+        if basis_age_ms is not None:
+            metadata['basis_age_ms'] = basis_age_ms
         review = SafetyReview('cancelled', '', (reason,), stage='selector_request',
                               http_attempts=(0, 0, 0), twitch_attempted=False,
-                              context_metadata=(('ttl_skips', expired), ('quota_skips', self.quota_skips),
-                                                ('backoff', self.consecutive_silents), ('candidates', 0)))
+                              context_metadata=tuple(metadata.items()))
         self.quota_skips = 0
         await asyncio.to_thread(self.history_store.safety_event,
                                 'preview' if self.settings.mode == 'preview' else 'autonomous', review)
@@ -907,18 +929,25 @@ class Autonomous:
                         check_basis(decision, pending.messages, pending.new_ids)
                         if redact_secret(decision.reply, self.cfg.get("AI_API_KEY", "")) != decision.reply:
                             raise ValueError("secret in reply")
+                        invalid_reason = 'cancelled'
                         def valid(*, lease_reserved=False):
-                            return (current() and not set(decision.basis).intersection(self.consumed_ids)
-                                    and (not isinstance(local_bundle, LocalBundle)
-                                         or self.local_manager.is_current(local_bundle.snapshot))
-                                    and (creative_card_id is None or lease_reserved
-                                         or self.local_manager.is_allowed(local_bundle, creative_card_id))
-                                    and still_relevant(decision, pending.messages,
-                                        self.buffer.fresh(self.clock(), self.settings), pending.new_ids, self.clock(), self.settings,
-                                        observer_greeting=pending.request_trace.observer_greeting))
+                            nonlocal invalid_reason
+                            invalid_reason = 'cancelled'
+                            if (not current() or set(decision.basis).intersection(self.consumed_ids)
+                                    or (isinstance(local_bundle, LocalBundle)
+                                        and not self.local_manager.is_current(local_bundle.snapshot))
+                                    or (creative_card_id is not None and not lease_reserved
+                                        and not self.local_manager.is_allowed(local_bundle, creative_card_id))):
+                                return False
+                            if not still_relevant(decision, pending.messages,
+                                    self.buffer.fresh(self.clock(), self.settings), pending.new_ids, self.clock(), self.settings,
+                                    observer_greeting=pending.request_trace.observer_greeting):
+                                invalid_reason = 'stale_context'
+                                return False
+                            return True
                         def validate_reservation(*, lease_reserved=False):
                             if not valid(lease_reserved=lease_reserved):
-                                raise RequestCancelled(code=cancellation_reason('cancelled'))
+                                raise RequestCancelled(code=cancellation_reason(invalid_reason))
                         text = decision.reply
                         approval = None
                         if decision.action != "silent" and valid():
@@ -963,10 +992,10 @@ class Autonomous:
                             self.event("silent", action=decision.action, reason=decision.reason)
                             self.emit_status("silent", decision.reason)
                         elif not valid() or (decision.action == "reply" and not decision.target and not self.settings.allow_unaddressed):
-                            reason = cancellation_reason('Повод устарел или обсуждение сменилось.')
+                            reason = cancellation_reason(invalid_reason)
                             await self.finish_history(pending, "skipped", decision=decision, reason=reason)
                             self.event("skipped", reason=reason)
-                            self.emit_status("skipped", reason if re.fullmatch(r"[a-z0-9_]{1,48}", reason) else "stale_context")
+                            self.emit_status("skipped", reason)
                         elif repeats(text, previous):
                             await self.finish_history(pending, "skipped", decision=decision, reason="Повтор недавней реплики или вопроса.")
                             self.event("skipped", reason="Повтор недавней реплики или вопроса.")
@@ -1001,7 +1030,7 @@ class Autonomous:
                                                     user_id=target_id, source_rows=pending.messages)
                                 self.consecutive_silents = 0
                             final_reason = ('moderation_cancelled' if pending.generation == self.moderation_generation else
-                                            '' if sent else cancellation_reason('Реплика уступила приоритет или была отменена.'))
+                                            '' if sent else cancellation_reason(invalid_reason))
                             await self.finish_history(pending, "sent" if sent else "skipped", decision=decision,
                                 sent_text=text if sent else "", reason=final_reason)
                             self.event("published" if sent else "skipped", text if sent else "", decision.reason,
@@ -1021,6 +1050,9 @@ class Autonomous:
                         self.event("skipped", reason=reason)
                         self.emit_status("error" if review.status == "error" else "skipped", reason)
                     except RequestCancelled as exc:
+                        if exc.code == 'ttl_expired' and pending.request_trace.stage == 'selector_request':
+                            metadata = pending.request_trace.metadata
+                            metadata['ttl_skips'] = metadata.get('ttl_skips', 0) + metadata.get('candidates', 0)
                         status = 'error' if exc.code == 'quota_storage_error' else 'cancelled'
                         if pending.review_ref is not None:
                             previous_review = pending.review_ref[0]
@@ -1092,16 +1124,19 @@ class Autonomous:
             return
         self._safety_error_reported = False
         rows = tuple(dict(row) for row in self.buffer.fresh(now, self.settings))
-        new_ids = frozenset(row["sequence"] for row in rows if row["sequence"] > self.last_checked
-                            and now - row["time"] <= self.settings.reply_ttl_seconds)
-        expired = sum(row['sequence'] > self.last_checked for row in rows) - len(new_ids)
+        ttl = self.settings.reply_ttl_seconds
+        new_rows = [row for row in rows if row["sequence"] > self.last_checked]
+        new_ids = frozenset(row["sequence"] for row in new_rows if now - row["time"] <= ttl)
+        expired = len(new_rows) - len(new_ids)
         self.last_checked = rows[-1]["sequence"]
         self.batch_started = None
         self.quota_checked = 0
-        if not new_ids:
-            if expired:
-                await self.record_selector_skip('ttl_expired', expired)
-                self.emit_status("skipped", "ttl_expired")
+        if not new_rows:
+            return
+        age = max(0, now - max(row["time"] for row in new_rows))
+        if ttl <= age or ttl - age < _selector_floor(ttl):
+            await self.record_selector_skip('ttl_expired', len(new_rows), basis_age_ms=_age_ms(age))
+            self.emit_status("skipped", "ttl_expired")
             return
         base_delay = self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
         if self.executor is None:
@@ -1110,14 +1145,18 @@ class Autonomous:
         generation, cancel = self.generation, Event()
         request_trace = RequestTrace()
         request_trace.metadata.update(new_messages=len(new_ids), candidates=0, backoff=self.consecutive_silents,
-                                      ttl_skips=expired, quota_skips=self.quota_skips)
+                                      ttl_skips=expired, quota_skips=self.quota_skips, basis_age_ms=_age_ms(age))
         self.quota_skips = 0
         selected_plan = None
         request_channel = self.cfg.get('TWITCH_CHANNEL', '').casefold()
-        deadline = min(now + self.settings.reply_ttl_seconds,
-                       max(row["time"] for row in rows if row["sequence"] in new_ids) + self.settings.reply_ttl_seconds)
+        deadline = now + ttl - age
         window = RequestWindow(deadline, self.monotonic_clock() + max(0, deadline - now))
         local_snapshot = self.local_manager.snapshot() if self.local_manager is not None else None
+        def prepare_selection(freshest):
+            # A newer filtered acknowledgement cannot extend a real candidate's TTL.
+            window.tighten(freshest + ttl)
+            request_trace.metadata['basis_age_ms'] = _age_ms(self.clock() - freshest)
+
         def prepare_generation(plan):
             nonlocal selected_plan
             self.before_generation(plan, rows, new_ids, generation, cancel, window, request_trace)
@@ -1133,7 +1172,7 @@ class Autonomous:
                   "before_request": lambda: self.before_request(generation, cancel, window, local_snapshot,
                                                                  request_trace, request_channel,
                                                                  selected_plan=selected_plan, messages=rows, new_ids=new_ids),
-                  "before_generation": prepare_generation}
+                  "before_selection": prepare_selection, "before_generation": prepare_generation}
         if self.local_manager is not None:
             kwargs.update(local_manager=self.local_manager, local_snapshot=local_snapshot)
         history_ref = [None, None]

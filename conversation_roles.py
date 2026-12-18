@@ -183,6 +183,16 @@ def roles_data(roles):
     return [asdict(role) for role in roles]
 
 
+_PERSONAL_LABEL = re.compile(
+    r"\b(?:ты|вы)\s+(?:како[йе]|какая|какие|хейтер\w*|токсик\w*|зл\w*|груб\w*|вредн\w*|"
+    r"опять|тако[йе]|такая|такие|просто|вообще|слишком|реально)\b", re.I)
+_SELF_DEFENCE = re.compile(
+    r"(?:\bя\s+(?:(?:вовсе|вообще|же|просто)\s+){0,2}не\s+(?:хейтер\w*|токсик\w*|зл\w*|груб\w*|вредн\w*)"
+    r"|(?:\bя|(?:^|[?!…])\s*скорее)\s+(?:просто\s+)?"
+    r"(?:честн(?:ый|ая)|прямолинейн(?:ый|ая)|говорю правду|говорю как есть)"
+    r"|\bя\s+(?:же\s+)?(?:только|просто)\s+(?:шучу|подкалываю|высказываю мнение))\b", re.I)
+
+
 def impersonates_recipient(text, roles, basis, selected=()):
     """Small high-precision guard; broader semantic boundaries live in both AI stages."""
     recipients = [role for role in roles if role.id in basis]
@@ -190,6 +200,9 @@ def impersonates_recipient(text, roles, basis, selected=()):
         return False
     # General observer opinions ('согласна', 'думаю') remain available.
     directed = {role.id for role in recipients if role.kind in {'owner', 'viewer', 'unknown'}}
+    if _SELF_DEFENCE.search(text) and any(
+            row['sequence'] in directed and _PERSONAL_LABEL.search(row['text']) for row in selected):
+        return True
     for answer, request in ((r'терплю\b', r'потерпи(?:те)?\b'),
                             (r'подожду\b', r'подожди(?:те)?\b'),
                             (r'разрешаю\b', r'(?:разреши(?:те)?|можно)\b')):

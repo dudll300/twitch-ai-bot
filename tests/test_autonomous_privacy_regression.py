@@ -154,6 +154,24 @@ class TransportPrivacyRegression(unittest.TestCase):
             http.assert_not_called()
             self.assertEqual(privacy.safe_history_text(complex_text), privacy.HIDDEN_DATA)
 
+    def test_generator_gets_only_fixed_style_patterns_for_other_topics(self):
+        private = ('@unrelated Классика старого матча', '@unrelated SECRET_A — зато SECRET_SUBJECT',
+                   '«SECRET_QUOTE» — SECRET_END', 'Главное, чтоб SECRET_STORY',
+                   'SECRET_BODY. Главное, чтобы SECRET_PERSON', 'Зато SECRET_REWARD')
+        recent = [dict(text=text, time=i, target='unrelated', question='SECRET_QUESTION',
+                       source='reward' if i == 5 else 'autonomous', status='sent')
+                  for i, text in enumerate(private)]
+        result, http, _, trace = self.run_scene(recent_replies=recent)
+        self.assertEqual(result.action, 'reply')
+        generator = json.loads(http.call_args_list[1].args[0].data)['messages']
+        data = json.loads(generator[-1]['content'])
+        self.assertEqual(data['recent_bot_replies'], [])
+        self.assertCountEqual(data['avoid_style_patterns'], ['Зато…', '«…» — …', 'Главное, чтобы…'])
+        for marker in ('unrelated', 'SECRET_'):
+            self.assertNotIn(marker, str(generator))
+            self.assertNotIn(marker, str(trace))
+        self.assertNotIn('SECRET_QUESTION', str(http.call_args_list[0].args[0].data))
+
     def test_selection_diagnostics_and_no_retries(self):
         invalid_schema = asdict(plan())
         invalid_schema['basis'] = 'wrong'
@@ -259,6 +277,7 @@ class ControllerPrivacyRegression(unittest.IsolatedAsyncioTestCase):
             self.assertIs(type(metadata[key]), int)
             self.assertGreaterEqual(metadata[key], 0)
         self.assertEqual(metadata['creative_used'], 0)
+        self.assertEqual(metadata['basis_age_ms'], 5000)
         self.assertEqual(metadata['http_timeout_ms'], 8000)
         self.assertEqual(metadata['ttl_left_ms'], (self.settings.reply_ttl_seconds - 5) * 1000)
         for value in (rows()[-1]['text'], CFG['AI_API_KEY'], CFG['AI_PROMPT'], 'Подожду такого же дропа'):
@@ -268,6 +287,15 @@ class ControllerPrivacyRegression(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.controller.recent_replies[-1]['user_id'], rows()[-1]['user_id'])
         await self.controller.tick()
         self.assertEqual(len(self.sent), 1)
+
+    async def test_schema_subdiagnostic_is_allowlisted_without_provider_details(self):
+        bad = dict(version=2, action='reply', basis=[20], target='', reason='reaction',
+                   intent='PRIVATE_PROVIDER_VALUE')
+        http, _, _, event = await self.execute([response(bad)])
+        self.assertEqual(http.call_count, 1)
+        self.assertIn('autonomous_selection_schema_missing_field', event['reasons'])
+        self.assertIn('schema_field_topic', event['reasons'])
+        self.assertNotIn('PRIVATE_PROVIDER_VALUE', str(event))
 
     async def test_compact_plan_still_requires_full_publication_review(self):
         data = dict(version=2, action='reply', basis=[20], target='@' + rows()[-1]['author'],

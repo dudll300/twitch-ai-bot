@@ -205,50 +205,72 @@ def _plan_text(value):
             and not any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value))
 
 
+_PLAN_TYPES = dict(action=str, reason=str, basis=list, conversation=list, target=str, intent=str,
+                   topic=str, source_roles=list, stance=str, links=list)
+
+
 def _parse_plan(data, diagnostics):
-    if isinstance(data, dict) and set(data) in ({"action", "reason"}, {"version", "action", "reason"}):
-        version = data.get("version", 1)
-        if (type(version) is int and version in (1, 2)
-                and data["action"] == "silent" and isinstance(data["reason"], str) and data["reason"] in SILENT_REASONS):
-            return Plan("silent", reason=data["reason"], version=version)
-        raise PlanSchemaError("silent_format")
-    fields = {"action", "conversation", "basis", "target", "reason", "intent"}
     if not isinstance(data, dict):
         raise PlanSchemaError("wrong_type")
-    if (set(data) == (fields - {'conversation'}) | {'version', 'topic'}
-            and data['version'] == 2 and data['action'] == 'reply' and _ids(data['basis'], 1)):
-        data = dict(data, conversation=data['basis'], stance='observer', links=[], source_roles=[])
-        diagnostics.append('compact_single')
-    if not fields <= set(data):
-        raise PlanSchemaError("missing_field")
-    if set(data) - fields - {"source_roles", "topic", "version", "stance", "links"}:
+    if set(data) - _PLAN_TYPES.keys() - {"version"}:
         raise PlanSchemaError("unknown_field")
-    version, stance, raw_links = data.get("version", 1), data.get("stance", "observer"), data.get("links", [])
+    version = data.get("version", 1)
     if type(version) is not int or version not in (1, 2):
         raise PlanSchemaError("unsupported_version")
-    if version == 2 and not {"topic", "stance", "links"} <= set(data):
-        raise PlanSchemaError("missing_field")
-    if not isinstance(stance, str) or not isinstance(raw_links, list):
-        raise PlanSchemaError("wrong_type")
+    # Normalize only explicit v2 shorthand. Never overwrite supplied evidence,
+    # including a malformed or empty conversation, with inferred defaults.
+    if version == 2:
+        if "target" in data and data["target"] is None:
+            data = dict(data, target="")
+            diagnostics.append("normalized_target")
+        if data.get("action") == "reply" and type(data.get("basis")) is int and data["basis"] > 0:
+            data = dict(data, basis=[data["basis"]])
+            diagnostics.append("normalized_basis")
+        if data.get("action") == "reply" and "conversation" not in data and _ids(data.get("basis"), 1):
+            data = dict(data, conversation=data["basis"])
+            diagnostics.append("compact_single")
+    if data.get("action") == "silent" and (version == 2 or set(data) <= {"version", "action", "reason"}):
+        data = {"conversation": [], "basis": [], "target": "", "intent": "", **data}
+
+    required = {"action", "reason", "basis", "conversation", "target", "intent"}
+    if version == 2 and data.get("action") == "reply":
+        required.add("topic")
+    # Only local schema keys may appear in diagnostics, never provider keys or values.
+    for field, expected in _PLAN_TYPES.items():
+        if field not in data:
+            if field in required:
+                diagnostics.append("schema_field_" + field)
+                raise PlanSchemaError("missing_field")
+        elif (type(data[field]) is not expected or
+              (field in ("conversation", "basis") and any(type(value) is not int for value in data[field]))):
+            diagnostics.append("schema_field_" + field)
+            raise PlanSchemaError("wrong_type")
+    stance, raw_links = data.get("stance", "observer"), data.get("links", [])
     if stance not in {"observer", "direct"} or len(raw_links) > 8:
         raise PlanSchemaError("invalid_value")
     action, conversation, basis, target, reason, intent = (
         data[key] for key in ("action", "conversation", "basis", "target", "reason", "intent"))
     if action == 'reply' and target != '':
-        if not isinstance(target, str) or not re.fullmatch(r'@?[a-zA-Z0-9_]{1,25}', target.strip()):
+        if not re.fullmatch(r'@?[a-zA-Z0-9_]{1,25}', target.strip()):
             raise PlanSchemaError('target_format')
         normalized = target.strip().removeprefix('@').casefold()
         if normalized != target:
             diagnostics.append('normalized_target')
         target = normalized
     raw_roles, topic = data.get("source_roles", []), data.get("topic", "")
-    if (not isinstance(conversation, list) or not isinstance(basis, list)
-            or any(not isinstance(value, str) for value in (action, target, reason, intent))):
-        raise PlanSchemaError("wrong_type")
-    if any(type(value) is not int for value in conversation + basis):
-        raise PlanSchemaError("wrong_type")
-    if not isinstance(raw_roles, list) or len(raw_roles) > 8 or not isinstance(topic, str):
-        raise PlanSchemaError("wrong_type")
+    if action == "silent":
+        if (conversation or basis or target or intent or raw_roles or topic or raw_links
+                or stance != "observer" or reason in REPLY_REASONS):
+            diagnostics.append("schema_format_mix")
+            raise PlanSchemaError("silent_format")
+        if reason not in SILENT_REASONS:
+            raise PlanSchemaError("silent_format")
+        return Plan(action, reason=reason, version=version)
+    if action != "reply" or len(raw_roles) > 8:
+        raise PlanSchemaError("invalid_value")
+    if reason in SILENT_REASONS:
+        diagnostics.append("schema_format_mix")
+        raise PlanSchemaError("reply_format")
     if not _plan_text(topic):
         raise PlanSchemaError("reply_format")
     roles = []
@@ -279,18 +301,11 @@ def _parse_plan(data, diagnostics):
         if not isinstance(raw, dict) or set(raw) != set(SceneLink.__dataclass_fields__):
             raise PlanSchemaError("link_fields")
         link = SceneLink(**raw)
-        if (type(link.source) is not int or type(link.target) is not int
+        if (type(link.source) is not int or type(link.target) is not int or link.source <= 0 or link.target <= 0
                 or not isinstance(link.kind, str) or link.kind not in LINK_KINDS
                 or not link.evidence or not _plan_text(link.evidence)):
             raise PlanSchemaError("link_value")
         links.append(link)
-    if (action not in ("silent", "reply") or not isinstance(target, str)
-            or not isinstance(reason, str) or not isinstance(intent, str)):
-        raise PlanSchemaError("invalid_value")
-    if action == "silent":
-        if conversation != [] or basis != [] or target or intent or roles or topic or links or stance != "observer" or reason not in SILENT_REASONS:
-            raise PlanSchemaError("silent_format")
-        return Plan(action, reason=reason, version=version)
     if (not _ids(conversation, 8) or not _ids(basis, 4) or reason not in REPLY_REASONS
             or (target and not re.fullmatch(r"[a-z0-9_]{1,25}", target))
             or not intent.strip() or not _plan_text(intent)):
@@ -517,6 +532,21 @@ def _history(recent_replies):
              "time": datetime.fromtimestamp(row["time"], timezone.utc).isoformat()} for row in recent_replies]
 
 
+_STYLE_PATTERNS = (
+    ("Главное, чтобы…", re.compile(r"\bглавное\s*,?\s+чтобы?\b", re.I)),
+    ("Зато…", re.compile(r"(?:^|[.!?—–-]\s*)зато\b", re.I)),
+    ("Классика", re.compile(r"\bклассика\b", re.I)),
+    ("«…» — …", re.compile(r"«[^»]+»\s*[-–—]")),
+)
+
+
+def _style_hints(recent_replies):
+    """Only fixed labels cross topics. Never return matches, names or questions."""
+    texts = [re.sub(r"^\s*@[a-zA-Z0-9_]{1,25}\b[\s,:!-]*", "", row["text"])
+             for row in recent_replies[-5:]]
+    return [label for label, pattern in _STYLE_PATTERNS if any(pattern.search(text) for text in texts)]
+
+
 def _viewer_messages(messages, profiles, memory_data, viewer_context, *, target):
     prompt = []
     personal = bool(target)
@@ -549,7 +579,7 @@ def _viewer_messages(messages, profiles, memory_data, viewer_context, *, target)
 
 def request_decision(cfg, messages, settings, *, new_ids=None, recent_replies=(),
                      viewer_context="", profiles=(), memory_data=None, consumed_ids=(),
-                     before_request=None, before_generation=None,
+                     before_request=None, before_selection=None, before_generation=None,
                      local_manager=None, local_snapshot=None, on_result=None, request_trace=None,
                      greeting_ready=True):
     """One selector request; one generator request only for a valid fresh opportunity.
@@ -584,6 +614,9 @@ def request_decision(cfg, messages, settings, *, new_ids=None, recent_replies=()
         request_trace.diagnostics.append('gate_no_candidate')
         return observed(Decision("silent", reason=gate.reason))
     new_ids = gate.candidate_ids
+    if before_selection is not None:
+        before_selection(max(row["time"] for row in messages if row["sequence"] in new_ids))
+    recent_replies = tuple(row for row in recent_replies if row.get("status", "sent") == "sent")
     request_trace.considers_greeting = bool(gate.greeting_ids)
     request_trace.has_non_greeting_opportunity = bool(gate.candidate_ids - gate.greeting_ids)
     source_scene = build_scene(messages, hints)
@@ -642,18 +675,31 @@ def request_decision(cfg, messages, settings, *, new_ids=None, recent_replies=()
         "Эмоция, жалоба, победа, провал, шутка или общая тема — повод для reaction или joke, даже в реплике стримеру. "
         "Если спрашивают только о планах или фактах стримера либо просят его что-то сделать без отдельной темы, "
         "выбирай silent/streamer_request, без отговорок «я не знаю, но…». Не отвечай за других. "
-        "Верни только JSON версии 2. Предпочитай одно самодостаточное новое сообщение, особенно если связь неясна. "
-        'Для личного переживания target — логин автора basis. Пример для автора viewer: '
-        '{"version":2,"action":"reply","basis":[42],"target":"viewer","reason":"reaction","topic":"победа","intent":"поздравить"}. '
-        + ('Для общей ситуации, настроения чата или реплики в адрес третьего лица предпочитай пустой target: '
-           '{"version":2,"action":"reply","basis":[43],"target":"","reason":"joke","topic":"долгая очередь","intent":"подшутить над ожиданием"}. '
+        "Личная оценка или вопрос на «ты» без подтверждённого обращения к боту и без самостоятельной общей темы "
+        "(«ты какой-то хейтер», «Только пришла?») требуют silent/insufficient_context или silent/streamer_request. "
+        "Для обрывков «кайфы», «700мб», «я других не знаю(» и вопросов об экране «Это чей дом?» "
+        "включи в conversation связанную раннюю реплику, которая проясняет предмет, иначе silent/insufficient_context. "
+        "Самодостаточные истории, эмоции, шутки и прямые обращения к боту приветствуются. "
+        "Верни только один JSON версии 2 по одному из образцов. Подставляй реальные ID и логины без @. "
+        '1. Молчание {"version":2,"action":"silent","reason":"no_reason"}. '
+        "Другие причины молчания — streamer_request, offtopic, already_answered, insufficient_context. "
+        '2. Одно самодостаточное сообщение {"version":2,"action":"reply","basis":[42],"target":"viewer",'
+        '"reason":"reaction","topic":"первая победа","intent":"поздравить"}. '
+        '3. Цепочка из сообщения 51 «Хочу кактус» от friend и ответа 52 «Куплю тебе на праздник» от viewer '
+        '{"version":2,"action":"reply","conversation":[51,52],"basis":[52],"target":"viewer",'
+        '"reason":"reaction","topic":"кактус в подарок","intent":"поддержать предложение",'
+        '"source_roles":[{"id":51,"subject":"желание получить кактус"},{"id":52,"subject":"предложение подарка"}],'
+        '"links":[{"source":51,"target":52,"kind":"continuation","evidence":"Куплю тебе на праздник"}]}. '
+        "Если ответ зависит от раннего сообщения (например, что именно купить), обязательно включи его в conversation "
+        "и подтверди связь, иначе молчи. Одного упоминания предмета в topic недостаточно. "
+        "Для личной истории или переживания target — логин автора basis. "
+        + ('Для общей шутки, наблюдения или настроения чата оставляй "target":"", не тегай случайного автора. '
            if getattr(settings, "allow_unaddressed", True) else 'target обязателен, общие реплики без @ника сейчас выключены. ')
-        + 'Молчание: {"version":2,"action":"silent","reason":"no_reason"}. Также допустимы streamer_request, offtopic, already_answered, insufficient_context. '
-        "Для диалога дополнительно укажи conversation (1–8 ID одной цепочки), source_roles (только id и subject для каждого), "
-        "stance (direct только если все basis обращены к боту, иначе observer), links (до 8 связей). "
+        + "Для диалога укажи conversation (1–8 ID одной цепочки), source_roles (только id и subject для каждого), "
+        "links (до 8 связей). stance по умолчанию observer, direct только если все basis обращены к боту. "
         "Связь — reply_parent_id или объект links: source (ранний ID), target (поздний ID), evidence (точная цитата позднего), "
         "kind (answer, partial, clarification, correction, continuation, cancels, reported_speech). Соседство не связь. "
-        "basis — один ID в коротком формате или 1–4 ID из conversation в полном. topic — конкретная тема, "
+        "basis — массив целых ID, один в коротком формате или 1–4 из conversation в полном. topic — конкретная тема, "
         f"reason — answer, reaction, joke или question; intent — цель без готового текста. Текстовые поля до {PLAN_TEXT_LIMIT} символов, без переносов строк. "
         "Хотя бы один basis должен быть из new_message_ids; ни один basis не может быть из answered_message_ids. "
         "Не добавляй сообщение лишь для формального адресата или новизны. Новое «ага» не повод отвечать заново на старую историю. "
@@ -784,13 +830,16 @@ def request_decision(cfg, messages, settings, *, new_ids=None, recent_replies=()
         "и имеют приоритет над другими указаниями о длине, Markdown, стиле вывода или количестве реплик. "
         + CONTENT_SAFETY_RULE + " "
         "Не добавляй обращение @логин в начало: его добавляет приложение. Если target задан, не дублируй логин "
-        "или имя этого зрителя в самом начале текста (без «Ник, ...» сразу после @логина). "
+        "в самом начале текста. Соблюдай личные инструкции профиля, включая заданные обращения и прозвища. "
         "Без команд чата. Ссылки допустимы только по политике приложения. "
-        "Для reaction и joke по умолчанию одна короткая живая мысль в одном предложении. "
-        "Второе предложение добавляй только ради новой конкретной детали. Обходись без дежурных концовок, "
+        "Для reaction и joke по умолчанию одна короткая живая мысль в одном предложении, ориентир 40–90 символов без @логина. "
+        "Удачно «За время этой очереди можно успеть пройти другую игру». "
+        "Затянуто «Долгая очередь — это классика. Главное, чтобы ты не забывал получать удовольствие!». "
+        "Избегай недавних речевых шаблонов из avoid_style_patterns, обязательной рамки «цитата» — комментарий "
+        "и нравоучений в конце. Это не меняет заданные в профиле обращения и прозвища. "
+        "На личное обвинение или вопрос к другому без самостоятельной общей темы верни пустой text. "
+        "Обходись без дежурных концовок, "
         "не давай непрошеных советов и не выдумывай игровую механику. "
-        "Личные прозвища и подколы из профиля зрителя необязательны: не приклеивай их к нейтральным темам "
-        "и не повторяй одно и то же прозвище или шаблонный хвост из recent_bot_replies. "
         "Конкретный ответ, поздравление или живая короткая реакция предпочтительнее натянутой шутки. Не повторяй недавний ответ бота. "
         "Не выдумывай факты о людях, ход текущих каток, события на экране или слова стримера голосом "
         "(на обычное прощание или приветствие не оценивай невидимую игру). "
@@ -827,6 +876,7 @@ def request_decision(cfg, messages, settings, *, new_ids=None, recent_replies=()
         "participation_plan": plan_payload,
         "conversation_scene": scene,
         "selected_conversation": _chat_context(cfg, selected),
+        "avoid_style_patterns": _style_hints(recent_replies),
         "recent_bot_replies": _history(relevant_history)})})
     generator = protected_messages(generator)
     content = complete(generator, 512, "autonomous_generation")

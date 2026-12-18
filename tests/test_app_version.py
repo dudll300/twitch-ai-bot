@@ -13,7 +13,7 @@ class AppVersionTests(unittest.TestCase):
         self.addCleanup(app_version._git_build_id.cache_clear)
 
     def test_title_shows_version_only_before_one(self):
-        self.assertEqual(app_version.app_title(), "Twitch AI Bot v0.9.0")
+        self.assertEqual(app_version.app_title(), "Twitch AI Bot v0.9.1")
         for version in ("1.0.0", "2.0.0"):
             with patch.object(app_version, "VERSION", version):
                 self.assertEqual(app_version.app_title(), "Twitch AI Bot")
@@ -40,6 +40,6 @@ class AppVersionTests(unittest.TestCase):
         stream = io.StringIO()
         with patch("app_version.build_id", return_value="abcdef0"), patch("sys.stdout", stream):
             app_version.log_startup()
-        self.assertEqual(app_version.VERSION, "0.9.0")
+        self.assertEqual(app_version.VERSION, "0.9.1")
         self.assertIn(f"version={app_version.VERSION} commit=abcdef0", stream.getvalue())
         self.assertRegex(stream.getvalue(), r"started_at=\d{4}-\d\d-\d\dT.*\+00:00 log_timezone=UTC")

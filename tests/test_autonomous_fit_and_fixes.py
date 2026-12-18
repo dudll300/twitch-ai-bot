@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import Future
 from dataclasses import asdict, replace
 import io
+from itertools import combinations
 import json
 from pathlib import Path
 import tempfile
@@ -18,7 +19,7 @@ from memory import viewer_for
 from message_history import MessageHistory
 import participation as part
 from participation_gate import gate_candidates, message_kind
-from safety import REASON_NAMES, SafetyReview, describe_review
+from safety import CONTEXT_REVIEW_RULE, REASON_NAMES, SafetyReview, describe_review
 
 
 def row(sequence, text, author="viewer", time=None, user_id="123", **metadata):
@@ -33,6 +34,7 @@ def response(value):
 class EmoteAndFillerGateTests(unittest.TestCase):
     def test_twitch_emotes_greetings_and_fillers_are_classified_cleanly(self):
         cases = [
+            ("првт!", "greeting"),
             ("chundoHI", "greeting"),
             ("хай chundoHI", "greeting"),
             ("Привет всем chundoLove", "greeting"),
@@ -173,6 +175,26 @@ class ProtocolAndSafetyBugFixTests(unittest.TestCase):
             recent = store.safety_recent()
             self.assertEqual(recent[0]["reasons"], ("autonomous_selection_schema_role_coverage",))
 
+    def test_v2_errors_only_identify_local_fields_and_formats(self):
+        reply = dict(version=2, action='reply', basis=[1], target='', topic='матч',
+                     intent='поддержать', reason='reaction')
+        for data, category, detail in (
+                (dict(reply, basis='PRIVATE_VALUE'), 'wrong_type', 'schema_field_basis'),
+                (dict(reply, links={}), 'wrong_type', 'schema_field_links'),
+                (dict(reply, basis=[1, 2]), 'missing_field', 'schema_field_conversation'),
+                (dict(reply, action='silent', reason='no_reason'), 'silent_format', 'schema_format_mix'),
+                (dict(reply, reason='no_reason'), 'reply_format', 'schema_format_mix')):
+            diagnostics = []
+            with self.subTest(category=category, detail=detail):
+                with self.assertRaisesRegex(part.PlanSchemaError, category):
+                    part.parse_plan(json.dumps(data), diagnostics=diagnostics)
+                self.assertIn(detail, diagnostics)
+                self.assertTrue(set(diagnostics) <= REASON_NAMES.keys())
+        diagnostics = []
+        with self.assertRaises(part.PlanSchemaError):
+            part.parse_plan(json.dumps(dict(reply, PRIVATE_FIELD='PRIVATE_VALUE')), diagnostics=diagnostics)
+        self.assertNotIn('PRIVATE', str(diagnostics))
+
     def test_memory_viewer_for_is_case_insensitive_for_login(self):
         memory = {"streamer": {"facts": [], "jokes": []},
                   "viewers": [{"login": "lopotik", "user_id": "", "facts": ["Играет ночью"], "jokes": [], "avoid": []}]}
@@ -182,6 +204,38 @@ class ProtocolAndSafetyBugFixTests(unittest.TestCase):
 class NaturalFitTests(unittest.IsolatedAsyncioTestCase):
     cfg = {"AI_MODEL": "primary", "AI_API_KEY": "test-key", "AI_CHAT_URL": "https://example.test/v1/chat/completions",
            "TWITCH_CHANNEL": "host", "TWITCH_BOT_NAME": "helper", "AI_PROMPT": "Характер бота."}
+
+    def test_selector_examples_parse_and_dependent_offer_includes_earlier_item(self):
+        rows = [row(1, 'Хочу драконово дерево', author='other', user_id='789'),
+                row(2, 'давай куплю шо хош')]
+        plan = dict(version=2, action='reply', conversation=[1, 2], basis=[2], target='viewer',
+                    topic='драконово дерево', reason='reaction', intent='поддержать предложение',
+                    links=[dict(source=1, target=2, kind='continuation', evidence='давай куплю')])
+        profiles = [dict(login='viewer', user_id='123', aliases=[], enabled=True, prompt='Называй меня мистер дудл')]
+        with patch('participation.request_completion', side_effect=[json.dumps(plan),
+                   json.dumps({'text': 'Щедрое предложение, мистер дудл!'})]) as api:
+            result = part.request_decision(self.cfg, rows, auto.AutoSettings(), new_ids={2}, profiles=profiles)
+        self.assertEqual(result.action, 'reply')
+        selector, generator = [call.args[2] for call in api.call_args_list]
+        rules = ' '.join(entry['content'] for entry in selector if entry['role'] == 'system')
+        decoder = json.JSONDecoder()
+        examples = [part.parse_plan(json.dumps(decoder.raw_decode('{"version":2' + tail)[0]))
+                    for tail in rules.split('{"version":2')[1:]]
+        self.assertTrue(any(example.action == 'silent' for example in examples))
+        self.assertTrue(any(len(example.conversation) == 1 for example in examples))
+        self.assertTrue(any(len(example.conversation) > 1 and example.links and example.source_roles
+                            for example in examples))
+        for cue in ('кайфы', '700мб', 'я других не знаю(', 'Это чей дом?'):
+            self.assertIn(cue, rules)
+        data = json.loads(generator[-1]['content'])
+        self.assertEqual([item['text'] for item in data['selected_conversation']], [r['text'] for r in rows])
+        self.assertIn('Называй меня мистер дудл', str(generator))
+        self.assertNotIn('прозвища и подколы из профиля зрителя необязательны', str(generator))
+        for prompt in (' '.join(item['content'] for item in generator[:-1]), CONTEXT_REVIEW_RULE):
+            self.assertIn('сломал что-то', prompt)
+            self.assertIn('сломался', prompt)
+            self.assertIn('topic', prompt)
+            self.assertIn('покупки', prompt)
 
     def test_generator_sees_recent_replies_to_same_target_across_topics_without_leaking_others(self):
         rows = [row(10, "Интересно какие у кого итоги года на твиче будут", author="lopotik", user_id="77")]
@@ -317,13 +371,59 @@ class NaturalFitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"target":"viewer"', rules)
         self.assertNotIn('"target":"@viewer"', rules)
         self.assertTrue({'compact_single', 'normalized_target', 'unwrapped_json'} <= set(trace.diagnostics))
-        for target in (None, '@', ' ', '@@viewer', 'someone'):
+        diagnostics = []
+        untargeted = part.parse_plan(json.dumps(dict(data, target=None)), diagnostics=diagnostics)
+        self.assertEqual(untargeted.target, '')
+        self.assertIn('normalized_target', diagnostics)
+        for target in (False, 0, [], '@', ' ', '@@viewer', 'someone'):
             with self.subTest(target=target), self.assertRaises(ValueError):
                 part.check_plan(part.parse_plan(json.dumps(dict(data, target=target))), rows, {1})
         for invalid in ('comment ' + raw, raw + ' text', json.dumps(dict(data, basis=[1, 2])),
                         '{"action":"silent","action":"silent","reason":"no_reason"}'):
             with self.assertRaises(ValueError):
                 part.parse_plan(invalid)
+
+    def test_v2_default_fields_are_independently_optional(self):
+        reply = dict(version=2, action='reply', reason='reaction', basis=[1], target='viewer',
+                     topic='матч', intent='поздравить')
+        silent = dict(version=2, action='silent', reason='no_reason')
+        for base, defaults in (
+            (reply, dict(conversation=[1], stance='observer', links=[], source_roles=[])),
+            (silent, dict(conversation=[], basis=[], stance='observer', links=[], source_roles=[],
+                          target='', intent='', topic='')),
+        ):
+            expected = part.parse_plan(json.dumps(dict(base, **defaults)))
+            for size in range(len(defaults) + 1):
+                for subset in combinations(defaults.items(), size):
+                    with self.subTest(fields=subset):
+                        self.assertEqual(part.parse_plan(json.dumps(dict(base, **dict(subset)))), expected)
+
+    def test_normalization_keeps_id_and_graph_checks(self):
+        data = dict(version=2, action='reply', reason='reaction', basis=2, target=None,
+                    topic='матч', intent='поздравить')
+        diagnostics = []
+        plan = part.parse_plan(json.dumps(data), diagnostics=diagnostics)
+        self.assertEqual((plan.basis, plan.conversation, plan.target), ((2,), (2,), ''))
+        self.assertIn('normalized_basis', diagnostics)
+        rows = [row(1, 'Новый матч', message_id='m'), row(2, 'Победили!', reply_parent_id='m')]
+        part.check_plan(plan, rows, {2})
+        with self.assertRaises(part.RequestCancelled):
+            part.check_plan(plan, rows, {2}, {2})
+        with self.assertRaisesRegex(part.PlanSchemaError, 'no_fresh_basis'):
+            part.check_plan(plan, rows, {1})
+        for basis in (True, 0, -1, 2.0, '2', [2, 2], [1, 2], [None]):
+            with self.subTest(basis=basis), self.assertRaises(part.PlanSchemaError):
+                part.parse_plan(json.dumps(dict(data, basis=basis)))
+        for change in (dict(basis=3), dict(conversation=[1, 3]), dict(conversation=[1, 2],
+                       links=[dict(source=1, target=2, kind='continuation', evidence='выдумка')])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                part.check_plan(part.parse_plan(json.dumps(dict(data, **change))), rows, {2})
+        chain = part.parse_plan(json.dumps(dict(data, basis=[1, 2], conversation=[1, 2])))
+        part.check_plan(chain, rows, {2})
+        with self.assertRaisesRegex(part.PlanSchemaError, 'mixed_threads'):
+            part.check_plan(chain, [dict(rows[0], thread_id='left'), dict(rows[1], thread_id='right')], {2})
+        with self.assertRaisesRegex(part.PlanSchemaError, 'disconnected'):
+            part.check_plan(chain, [rows[0], row(2, 'Победили!')], {2})
 
     def test_missing_roles_need_structural_links(self):
         data = dict(version=2, action='reply', basis=[2], conversation=[1, 2], target='', reason='reaction',

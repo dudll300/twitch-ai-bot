@@ -238,6 +238,63 @@ class PipelineControllerTests(unittest.IsolatedAsyncioTestCase):
         await self.controller.tick()
         self.assertLess(self.controller.next_check, self.now + 120)
 
+    async def test_selector_floor_skips_five_seconds_without_reserving_http(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
+        auto.save_settings(self.root / 'autonomous.json', replace(self.settings, reply_ttl_seconds=15))
+        self.controller.refresh()
+        for index in range(3):
+            self.controller.receive(line(f'viewer{index}', f'История победы {index}'))
+        self.now += 10
+        self.monotonic += 10
+        await self.controller.tick()
+        self.assertFalse(self.executor.calls)
+        self.assertFalse(self.controller.requests)
+        event = store.safety_recent()[0]
+        self.assertIn('ttl_expired', event['reasons'])
+        self.assertEqual(event['context_metadata']['basis_age_ms'], 10000)
+        self.assertEqual(event['context_metadata']['ttl_skips'], 3)
+
+    async def test_fresh_ack_cannot_extend_the_last_selector_candidate(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
+        for index in range(3):
+            self.controller.receive(line(f'viewer{index}', f'История победы {index}'))
+        self.now += 22
+        self.monotonic += 22
+        self.controller.receive(line('other', 'ага'))
+        self.now += 3
+        self.monotonic += 3
+        await self.controller.tick()
+        self.assertEqual(self.execute(), [])
+        await self.controller.tick()
+        self.assertFalse(self.controller.requests)
+        event = store.safety_recent()[0]
+        self.assertIn('ttl_expired', event['reasons'])
+        self.assertEqual(event['context_metadata']['basis_age_ms'], 25000)
+
+    async def test_floor_does_not_limit_small_ttls_or_later_stages(self):
+        auto.save_settings(self.root / 'autonomous.json', replace(self.settings, reply_ttl_seconds=5))
+        self.controller.refresh()
+        await self.start()
+        calls = self.execute()
+        self.assertEqual([timeout for _, timeout in calls], [2, 2])
+
+    async def test_stale_after_generation_preserves_code_and_basis_age(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
+        await self.start()
+        self.assertEqual(len(self.execute()), 2)
+        self.now += 4
+        self.monotonic += 4
+        for index in range(3):
+            self.controller.receive(line(f'other{index}', f'Куплю пиццу {index}'))
+        await self.controller.tick()
+        event = store.safety_recent()[0]
+        self.assertIn('stale_context', event['reasons'])
+        self.assertEqual(event['context_metadata']['basis_age_ms'], 7000)
+        self.assertEqual(event['http_attempts'], (1, 1, 0))
+
     async def test_shared_deadline_reduces_second_timeout(self):
         await self.start()
         def elapsed():
@@ -298,6 +355,20 @@ class PipelineControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(calls)
         self.assertFalse(self.controller.quota)
         self.assertEqual(len(self.controller.requests), 0)  # No HTTP started; rollback precedes HTTP under the lock.
+        self.assertEqual(json.loads((self.root / 'autonomous-quota.json').read_text())['requests'], [])
+
+    async def test_selector_floor_after_slow_quota_write_refunds_before_http(self):
+        await self.start()
+        write = self.controller.write_quota
+        def delayed(*args):
+            write(*args)
+            if args[1]:
+                self.monotonic += 22
+                self.now += 22
+        with patch.object(self.controller, 'write_quota', side_effect=delayed):
+            self.assertFalse(self.execute())
+        await self.controller.tick()
+        self.assertFalse(self.controller.requests)
         self.assertEqual(json.loads((self.root / 'autonomous-quota.json').read_text())['requests'], [])
 
     async def test_counter_write_failure_blocks_http_and_fails_closed(self):
