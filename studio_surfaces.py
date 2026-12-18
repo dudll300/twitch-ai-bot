@@ -9,13 +9,15 @@ from PySide6.QtWidgets import QApplication, QWidget, QFrame, QAbstractScrollArea
 
 @lru_cache(maxsize=2)
 def _mask(peak):
-    data = bytearray(224 * 224)
-    axis = [abs((i + .5) / 2 - 56) - 16 for i in range(224)]
-    for y, qy in enumerate(axis):
-        for x, qx in enumerate(axis):
-            # A 64px rounded panel inside 24px of transparent padding.
-            distance = max(0, hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - 16)
-            data[y * 224 + x] = round(peak * exp(-.5 * (distance / 9) ** 2))
+    # Mirror one quadrant of a 64px rounded panel with 24px of padding.
+    # Flat edges share the same distance samples as the corner's axes.
+    axis = [max(0, 40 - (i + .5) / 2) for i in range(112)]
+    rows = []
+    for y in axis:
+        half = bytes(round(peak * exp(-.5 * (max(0, hypot(x, y) - 16) / 9) ** 2))
+                     for x in axis)
+        rows.append(half + half[::-1])
+    data = b"".join(rows + rows[::-1])
     return QImage(data, 224, 224, 224, QImage.Format_Alpha8).copy()
 
 
@@ -66,9 +68,16 @@ class GlowSurface(QWidget):
         painter.fillRect(event.rect(), QColor(PALETTES[theme]["bg"]))
         painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         image = _halo(theme)
+        dirty = QRectF(event.rect())
         for panel in self.findChildren(QFrame, "card"):
             if not panel.isVisibleTo(self):
                 continue
+            position = panel.mapTo(self, panel.rect().topLeft())
+            rect = QRectF(position.x(), position.y(), panel.width(), panel.height())
+            if not rect.adjusted(-24, -24, 24, 24).intersects(dirty):
+                continue
+            if rect.adjusted(16, 16, -16, -16).contains(dirty):
+                continue  # Entirely inside the omitted center slice.
             ancestor = panel.parentWidget()
             chain = []
             while ancestor is not None and ancestor is not self:
@@ -77,10 +86,6 @@ class GlowSurface(QWidget):
                 chain.append(ancestor)
                 ancestor = ancestor.parentWidget()
             if ancestor is not self:
-                continue
-            position = panel.mapTo(self, panel.rect().topLeft())
-            rect = QRectF(position.x(), position.y(), panel.width(), panel.height())
-            if not rect.adjusted(-24, -24, 24, 24).intersects(QRectF(event.rect())):
                 continue
             clip = QRectF(self.rect())
             for parent in chain:
@@ -99,6 +104,8 @@ class GlowSurface(QWidget):
                                24 if rect.right() <= visible.right() else 0,
                                24 if rect.bottom() <= visible.bottom() else 0)
                 clip = clip.intersected(visible)
+            if not clip.intersects(dirty):
+                continue
             painter.save()
             painter.setClipRect(clip, Qt.IntersectClip)
             _draw_halo(painter, rect, image)

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from autonomous import AutoSettings
 from conversation_roles import SourceRole, identity_context, source_hint
-from conversation_scene import SceneLink, build_scene
+from conversation_scene import PERSONAL, SceneLink, build_scene, closed_opportunity, reconcile_plan
 from participation import Plan, ParticipationError, parse_plan, request_decision
 
 
@@ -43,6 +43,101 @@ class ConversationSceneTests(unittest.TestCase):
         self.assertEqual(data["participation_plan"]["stance"], "observer")
         self.assertNotIn("Отшутиться, что я бот", data["participation_plan"]["intent"])
         self.assertEqual(data["conversation_scene"]["messages"][0]["recipient"]["kind"], "unknown")
+
+    def test_first_person_past_and_similar_nouns_do_not_address_someone(self):
+        for text in ("Я устал", "Я вчера смотрел", "Я слышал", "Я видел", "творог", "творчество"):
+            with self.subTest(text=text):
+                self.assertIsNone(PERSONAL.search(text))
+        for text in ("Устала сегодня?", "Ты видел?", "у вас", "для вас", "к вам", "твоя", "твоё", "твоими"):
+            with self.subTest(text=text):
+                self.assertIsNotNone(PERSONAL.search(text))
+
+    def test_personal_criticism_does_not_make_an_observer_the_recipient(self):
+        for prefix in ('', '@host ', '@friend ', '@helper '):
+            rows = [row(1, prefix + 'ты какой-то хейтер')]
+            for reply in ('Хейтер? Скорее просто честная, но с языком без фильтра.',
+                          'Я не хейтер, я просто говорю правду.', 'Я просто честная!'):
+                with self.subTest(prefix=prefix, reply=reply):
+                    decision, _ = self.run_scene(rows, text=reply)
+                    self.assertEqual(decision.action, 'reply' if prefix == '@helper ' else 'silent')
+        for reply in ('Я думаю, критика игры и хейт — разные вещи.', 'Согласна, баланс спорный.',
+                      'Она скорее просто честная насчёт баланса.', 'Мне кажется, она просто шутит.'):
+            decision, _ = self.run_scene([row(1, 'Ты хейтер, но баланс и правда спорный')], text=reply)
+            self.assertEqual(decision.action, 'reply')
+
+    def test_subjectless_past_question_is_not_a_fact_about_the_author(self):
+        for source in ('Только пришла?', 'Пришёл?', 'Уже зашли?', 'Начала?', 'Подключился?',
+                       'Вернулась?', 'Проснулись?', 'А ты уже вернулся?'):
+            with self.subTest(source=source):
+                self.assertIsNotNone(PERSONAL.search(source))
+        for source in ('Я только пришла', 'Она уже зашла?', 'Матч начался?', 'Вернулась домой.',
+                       'Только пришла посылка?', 'Вернулась она?', 'Начал он?'):
+            self.assertIsNone(PERSONAL.search(source))
+        decision, calls = self.run_scene([row(1, 'Только пришла?')],
+            text='Судя по «только пришла», ты и сама присоединилась недавно?')
+        self.assertEqual(decision.action, 'silent')
+        self.assertIn('Не отвечай за адресата', json.loads(calls[1][-1]['content'])['participation_plan']['intent'])
+
+    def test_only_evidenced_speakers_own_a_quotation(self):
+        for word in ("неделе вчера сегодня завтра утром вечером ночью тут там здесь мне тебе нам вам им "
+                     "мы они люди все новостях чате стриме игре потом сначала").split():
+            with self.subTest(word=word):
+                statement = build_scene([row(1, f"{word} говорили, что будет патч")])["messages"][0]["statement"]
+                self.assertNotIn("quoted_speaker", statement)
+        for text in ("я сказал", "Я говорил, что будет патч", "я ещё говорил о патче"):
+            with self.subTest(text=text):
+                statement = build_scene([row(1, text)])["messages"][0]["statement"]
+                self.assertEqual(statement["quoted_speaker"]["kind"], "author")
+
+    def test_subordinate_clauses_are_not_open_questions(self):
+        for text in ("Я понял почему лагает стрим", "Знаю, как пройти игру", "Знаю почему лагает",
+                     "Вот почему так долго", "Потому что идёт дождь"):
+            with self.subTest(text=text):
+                self.assertNotIn("question_state", build_scene([row(1, text)])["messages"][0])
+        for text in ("Я понял почему?", "Как пройти игру", "А почему так долго", "Кто пойдёт со мной"):
+            self.assertEqual(build_scene([row(1, text)])["messages"][0]["question_state"], "open")
+
+    def test_uncertainty_never_closes_a_question_even_with_explicit_reply(self):
+        question = row(1, "Когда начнётся матч?", message_id="q")
+        for marker in ("Кажется", "Вроде", "Возможно", "Может быть", "Наверное", "Не уверен"):
+            with self.subTest(marker=marker):
+                answer = row(2, f"{marker}, через полчаса", "friend", reply_parent_id="q")
+                entries = build_scene([question, answer])["messages"]
+                self.assertEqual(entries[1]["statement"]["state"], "uncertain")
+                self.assertEqual(entries[0]["question_state"], "open")
+
+    def test_uncertain_basis_preserves_topic_and_bounded_selector_intent(self):
+        rows = [row(1, "Наверное, матч затянется")]
+        for intent in ("Пошутить о длительности", "Пошутить " + "д" * 231):
+            plan = Plan("reply", (1,), (1,), "viewer", "joke", intent, (SourceRole(1, subject="матч"),),
+                        "Долгий матч", version=2)
+            result = reconcile_plan(plan, build_scene(rows), rows)
+            self.assertEqual(result.topic, plan.topic)
+            self.assertTrue(result.intent.startswith("Пошутить"))
+            self.assertIn("за факт", result.intent)
+            self.assertLessEqual(len(result.intent), 240)
+            self.assertEqual(parse_plan(json.dumps(asdict(result))), result)
+
+    def test_capitalized_uncertainty_marker_is_neither_actor_nor_speaker(self):
+        for marker in ("Кажется", "Вроде", "Наверное", "Возможно"):
+            with self.subTest(marker=marker):
+                rows = [row(1, f"{marker} купил пропуск")]
+                scene = build_scene(rows)
+                self.assertEqual(scene["messages"][0]["statement"]["subject"]["kind"], "unknown")
+                plan = Plan("reply", (1,), (1,), "viewer", "reaction", "Обсудить", topic="пропуск")
+                self.assertEqual(reconcile_plan(plan, scene, rows).topic, plan.topic)
+                reported = build_scene([row(1, f"{marker} говорил про пропуск")])
+                self.assertNotIn("quoted_speaker", reported["messages"][0]["statement"])
+
+    def test_non_basis_uncertainty_is_harmless_but_negation_and_quotes_still_matter(self):
+        roles = (SourceRole(1, subject="патч"), SourceRole(2, subject="патч", linked_to=1, relation="Продолжение"))
+        plan = Plan("reply", (1, 2), (2,), "viewer", "reaction", "Обсудить патч", roles, "Обновление")
+        for earlier, keep in (("Кажется, будет патч", True), ("Я не купил пропуск", False),
+                              ("Я передумал покупать пропуск", False), ("Костя говорил о патче", False)):
+            with self.subTest(earlier=earlier):
+                rows = [row(1, earlier), row(2, "Дождались патча")]
+                result = reconcile_plan(plan, build_scene(rows), rows)
+                self.assertEqual(result.intent == plan.intent, keep)
 
     def test_explicit_bot_and_owner_addresses_are_distinct(self):
         for source, expected in (("@helper у тебя сегодня работа?", "reply"),
@@ -129,8 +224,9 @@ class ConversationSceneTests(unittest.TestCase):
         rows = self.bp_rows() + [row(298, "ага", time=100)]
         plan = Plan("reply", (296, 298), (298, 296), "viewer", "joke", "Снова обсудить вопрос")
         decision, calls = self.run_scene(rows, plan=plan, new_ids={298})
-        self.assertEqual(decision.reason, "already_answered")
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(decision.action, "silent")
+        self.assertEqual(len(calls), 0)
+        self.assertTrue(closed_opportunity(plan, build_scene(rows), rows))
 
     def test_280_new_reaction_can_add_value_but_cannot_blame_earlier_question(self):
         rows = self.bp_rows()

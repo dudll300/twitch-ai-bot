@@ -53,6 +53,14 @@ class PublicationReservationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event["twitch_attempted"])
         self.assertEqual(event["http_attempts"], (1, 1, 1))
         self.assertFalse(any(e["status"] in {"published", "preview"} for e in self.events))
+        detail = self.history.detail(record["id"])
+        self.assertEqual(record["answer"], "")
+        self.assertIsNone(detail["context"])
+        self.assertNotIn("preview", [e["status"] for e in detail["events"]])
+        self.assertEqual(len(self.history.safety_recent()), 1)
+        self.assertEqual(event["status"], "cancelled")
+        self.assertTrue(event["ai_attempted"])
+        self.assertIn(reason, event["reasons"])
 
     async def test_deadline_expiring_during_publication_quota_write_prevents_send(self):
         def expire():
@@ -74,6 +82,16 @@ class PublicationReservationTests(unittest.IsolatedAsyncioTestCase):
 
         await self.check_cancelled(expire, "ttl_expired")
 
+    async def test_preview_moderation_during_reservation_leaves_one_cancelled_event(self):
+        self.settings = replace(self.settings, mode="preview")
+        mid = fixtures.rows()[-1]["message_id"]
+        await self.check_cancelled(lambda: self.controller.receive(
+            f"@target-msg-id={mid} :tmi.twitch.tv CLEARMSG #channel :deleted"), "moderation_cancelled")
+
+    async def test_preview_cancel_flag_alone_prevents_commit(self):
+        self.settings = replace(self.settings, mode="preview")
+        await self.check_cancelled(lambda: self.controller.reviewing.cancel.set(), "cancelled")
+
     async def test_healthy_creative_reservation_is_sent_once_and_completes_lease(self):
         card = LocalCard("drop", "Дроп", (), "Отсылка к редкому игровому предмету.",
                          "Получение редкого игрового меча.", "Не использовать в серьёзном разговоре.",
@@ -86,12 +104,14 @@ class PublicationReservationTests(unittest.IsolatedAsyncioTestCase):
         http, pending, record, event = await self.execute(outputs=[
             fixtures.response(fixtures.asdict(fixtures.plan())),
             fixtures.response({"text": "Подожду такого же дропа", "creative_card_id": "drop"}),
-            fixtures.response({"allowed": True, "reasons": []}),
+            fixtures.response({"allowed": True, "reasons": [], "context_allowed": True, "context_reasons": []}),
         ])
         self.assertEqual(http.call_count, 3)
         self.writer.write.assert_called_once()
         self.assertEqual(record["status"], "sent")
         self.assertTrue(event["twitch_attempted"])
+        self.assertEqual(event["context_metadata"]["creative_used"], 1)
+        self.assertNotIn("drop", str(event))
         self.assertEqual(len(self.controller.quota), 1)
         uses = json.loads(manager.usage_path.read_text())["uses"]
         self.assertEqual(len(uses), 1)

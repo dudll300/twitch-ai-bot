@@ -66,9 +66,10 @@ def main():
             QTest.qWait(30)
             selection = page.list.itemDelegate().selection
             assert not stopped(selection.motion), "Viewer rows lack the history spring"
-            assert page._detail_transition.isVisible(), "Viewer details lack the history entrance"
+            assert page.prompt.isVisible() and page.prompt.toPlainText() == "Instruction 1"
             page.list.setCurrentRow(2)
-            wait_for(lambda: stopped(selection.motion) and not page._detail_transition.isVisible(), "Rapid viewer selection did not settle")
+            assert page.prompt.toPlainText() == "Instruction 2"
+            wait_for(lambda: stopped(selection.motion), "Rapid viewer selection did not settle")
             assert page.prompt.toPlainText() == "Instruction 2" and page.rows == initial_profiles
             page.prompt.setFocus()
             page.prompt.moveCursor(QTextCursor.End)

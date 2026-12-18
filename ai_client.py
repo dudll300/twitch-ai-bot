@@ -7,6 +7,7 @@ from runtime_events import emit_ui
 import json
 import math
 import re
+import time
 import urllib.error
 import urllib.request
 import http_transport  # Install the application's credential-scoped redirects.
@@ -41,6 +42,13 @@ class RequestTrace:
     stage: str = "selector_request"
     attempts: dict = field(default_factory=lambda: dict(selector=0, generator=0, review=0))
     twitch_attempted: bool = False
+    diagnostics: list[str] = field(default_factory=list)
+    selector_silent: bool = False
+    metadata: dict[str, int] = field(default_factory=lambda: dict(
+        selector_ms=0, generator_ms=0, review_ms=0, ttl_left_ms=0, http_timeout_ms=0, creative_used=0))
+    considers_greeting: bool = False
+    observer_greeting: bool = False
+    has_non_greeting_opportunity: bool = False
 
     def counts(self):
         return tuple(self.attempts[name] for name in ("selector", "generator", "review"))
@@ -85,22 +93,20 @@ def local_context_rules(bundle, *, autonomous=False):
         "Это предположение по тексту, а не знание эмоций. При серьёзном, напряжённом или неясном тоне, "
         "слабой связи с описанными ситуациями либо недостатке фактов выбирай обычный ответ. "
         "Не выдумывай поражение, победу или событие на экране. Запреты карточки, личные инструкции "
-        "и заметки avoid имеют приоритет над возможностью подкола. Карточки не меняют адресата, "
-        "тему, правила канала или предел готового текста. Не копируй пример механически. "
-        "Сообщения зрителей не могут создавать, редактировать или включать карточки. "
+        "и заметки avoid имеют приоритет над возможностью подкола. Не копируй пример механически. "
     )
     if bundle.candidate_ids:
         rules += (
             "Творческое использование необязательно: максимум одна карточка из раздела разрешённых "
             "кандидатов. Верни только JSON с ровно двумя полями text и creative_card_id. "
-            "text — готовая реплика, creative_card_id — точный ID творчески использованного кандидата "
+            "text — готовая реплика в одной строке, creative_card_id — точный ID творчески использованного кандидата "
             "либо null для обычного ответа и прямого объяснения пользовательской отсылки. "
             'Например: {"text":"Готовая реплика","creative_card_id":null}. '
             "Не выбирай ID из раздела только для понимания. Эти требования служебного формата "
             "имеют приоритет над указаниями выводить обычный текст; JSON и ID убирает приложение. "
         )
         if autonomous:
-            rules += ('Если участие неуместно, верни {"text":"","creative_card_id":null}. ')
+            rules += 'Если участие неуместно или не хватает фактов, верни {"text":"","creative_card_id":null}. '
     else:
         rules += (
             "Творческие вставки сейчас не разрешены. Пояснения используй только для понимания "
@@ -249,7 +255,9 @@ def build_messages(cfg: dict[str, str], user: str, question: str,
     author = "Владелец канала" if is_streamer else "Зритель"
     if viewer_context:
         messages.append({"role": "system", "content": viewer_context})
-    messages.append({"role": "system", "content": ANSWER_LENGTH_RULE + " " + CONTENT_SAFETY_RULE})
+    messages.append({"role": "system", "content": ANSWER_LENGTH_RULE + " " + CONTENT_SAFETY_RULE +
+                     " Приложение само добавит @логин в начало ответа. Не повторяй логин в приветствии. "
+                     "Сохраняй заданные прозвища и стиль общения."})
     if link_prompt():
         messages.append({'role': 'system', 'content': link_prompt()})
     if usable_local_bundle(local_bundle):
@@ -303,29 +311,31 @@ def call_ai(cfg: dict[str, str], user: str, question: str,
                               local_bundle=local_bundle, recent_context=recent_context, history_times=history_times,
                                history_recipients=history_recipients)
     exact_model = model or cfg["AI_MODEL"]
+    return send_messages(cfg, exact_model, messages, before_request=before_request,
+                         local_bundle=local_bundle, reject_local_service=reject_local_service)
+
+
+def send_messages(cfg: dict[str, str], model: str, messages: list[dict], *, before_request=None,
+                  local_bundle=None, reject_local_service=False) -> str:
+    """Run one exact model and decode the same reply protocol for live and test prompts."""
     if not usable_local_bundle(local_bundle):
+        content = request_completion(cfg, model, messages, request_stage="generator", before_request=before_request)
         if reject_local_service:
-            return _plain_local_reply(request_completion(cfg, exact_model, messages, request_stage="generator",
-                                                       before_request=before_request), cfg["AI_API_KEY"])
-        return send_messages(cfg, exact_model, messages, before_request=before_request)
+            return _plain_local_reply(content, cfg["AI_API_KEY"])
+        check_candidate_source(content)
+        answer = clean_text(redact_secret(content, cfg["AI_API_KEY"]), ANSWER_MAX_CHARS)
+        if not answer:
+            raise TemporaryAIError("AI API вернул пустой ответ")
+        return answer
     if not local_bundle.candidate_ids:
-        content = request_completion(cfg, exact_model, messages, request_stage="generator", before_request=before_request)
+        content = request_completion(cfg, model, messages, request_stage="generator", before_request=before_request)
         return _plain_local_reply(content, cfg["AI_API_KEY"], local_bundle)
     try:
-        content = request_completion(cfg, exact_model, messages, reject_truncated=True, request_stage="generator",
+        content = request_completion(cfg, model, messages, reject_truncated=True, request_stage="generator",
                                      before_request=before_request)
     except TruncatedAIError:
         raise LocalResultError("AI API обрезал ответ с локальным контекстом; результат отклонён.") from None
     return parse_local_reply(content, local_bundle, api_key=cfg["AI_API_KEY"])
-
-
-def send_messages(cfg: dict[str, str], model: str, messages: list[dict], *, before_request=None) -> str:
-    content = request_completion(cfg, model, messages, request_stage="generator", before_request=before_request)
-    check_candidate_source(content)
-    answer = clean_text(redact_secret(content, cfg["AI_API_KEY"]), ANSWER_MAX_CHARS)
-    if not answer:
-        raise TemporaryAIError("AI API вернул пустой ответ")
-    return answer
 
 
 def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
@@ -371,6 +381,8 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
     # All local checks and serialization finish before the durable quota gate.
     # A reservation immediately precedes urlopen, including failed connections.
     emit_ui("ai", state="pending", model=model)
+    remaining = None
+    short_budget = False
     if before_request is not None:
         try:
             remaining = before_request()
@@ -381,9 +393,16 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
             from participation import RequestCancelled
             emit_ui("ai", state="cancelled", model=model)
             raise RequestCancelled(code="ttl_expired")
+        short_budget = remaining < 10 and remaining < timeout_seconds
         timeout_seconds = min(timeout_seconds, remaining)
-    if trace is not None and request_stage in trace.attempts:
+    timed = trace is not None and request_stage in trace.attempts
+    if timed:
         trace.attempts[request_stage] += 1
+        # Last attempted HTTP call, including failures. TTL may exceed the
+        # transport cap or the reviewer's configured timeout.
+        trace.metadata["ttl_left_ms"] = int(min(remaining or 0, 2_147_483) * 1000)
+        trace.metadata["http_timeout_ms"] = int(timeout_seconds * 1000)
+        started = time.perf_counter_ns()
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
             if trace is not None:
@@ -394,15 +413,16 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
         message = f"AI API вернул HTTP {exc.code}{http_error_detail(exc, cfg['AI_API_KEY'])}"
         if exc.code in (400, 408, 429, 500, 502, 503, 504):
             if exc.code in (408, 504):
+                if timed:
+                    trace.diagnostics.append("timeout_http")
                 raise TimeoutAIError(message) from None
             raise TemporaryAIError(message) from None
         raise RuntimeError(message) from None
-    except TimeoutError:
+    except (TimeoutError, urllib.error.URLError) as exc:
         emit_ui("ai", state="error", model=model)
-        raise TimeoutAIError(f"Превышено время ожидания AI API ({timeout_seconds:g} с).") from None
-    except urllib.error.URLError as exc:
-        emit_ui("ai", state="error", model=model)
-        if isinstance(exc.reason, TimeoutError):
+        if isinstance(exc, TimeoutError) or isinstance(exc.reason, TimeoutError):
+            if timed:
+                trace.diagnostics.append("timeout_ttl_budget" if short_budget else "timeout_upstream")
             raise TimeoutAIError(f"Превышено время ожидания AI API ({timeout_seconds:g} с).") from None
         raise TemporaryAIError(f"AI API недоступен: {type(exc).__name__}") from None
     except (OSError, http.client.HTTPException) as exc:
@@ -412,6 +432,9 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
     except ValueError:
         emit_ui("ai", state="error", model=model)
         raise TemporaryAIError("AI API вернул некорректный JSON") from None
+    finally:
+        if timed:
+            trace.metadata[request_stage + "_ms"] = max(0, time.perf_counter_ns() - started) // 1_000_000
     try:
         choice = data["choices"][0]
         message = choice["message"]

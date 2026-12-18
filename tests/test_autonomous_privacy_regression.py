@@ -154,6 +154,24 @@ class TransportPrivacyRegression(unittest.TestCase):
             http.assert_not_called()
             self.assertEqual(privacy.safe_history_text(complex_text), privacy.HIDDEN_DATA)
 
+    def test_generator_gets_only_fixed_style_patterns_for_other_topics(self):
+        private = ('@unrelated Классика старого матча', '@unrelated SECRET_A — зато SECRET_SUBJECT',
+                   '«SECRET_QUOTE» — SECRET_END', 'Главное, чтоб SECRET_STORY',
+                   'SECRET_BODY. Главное, чтобы SECRET_PERSON', 'Зато SECRET_REWARD')
+        recent = [dict(text=text, time=i, target='unrelated', question='SECRET_QUESTION',
+                       source='reward' if i == 5 else 'autonomous', status='sent')
+                  for i, text in enumerate(private)]
+        result, http, _, trace = self.run_scene(recent_replies=recent)
+        self.assertEqual(result.action, 'reply')
+        generator = json.loads(http.call_args_list[1].args[0].data)['messages']
+        data = json.loads(generator[-1]['content'])
+        self.assertEqual(data['recent_bot_replies'], [])
+        self.assertCountEqual(data['avoid_style_patterns'], ['Зато…', '«…» — …', 'Главное, чтобы…'])
+        for marker in ('unrelated', 'SECRET_'):
+            self.assertNotIn(marker, str(generator))
+            self.assertNotIn(marker, str(trace))
+        self.assertNotIn('SECRET_QUESTION', str(http.call_args_list[0].args[0].data))
+
     def test_selection_diagnostics_and_no_retries(self):
         invalid_schema = asdict(plan())
         invalid_schema['basis'] = 'wrong'
@@ -161,7 +179,7 @@ class TransportPrivacyRegression(unittest.TestCase):
         disconnected['source_roles'][1]['linked_to'] = 0
         cases = [(urllib.error.URLError('private body'), 'api'), (TimeoutError('private body'), 'timeout'),
                  (response(asdict(plan()), 'length'), 'truncated'), (response('not-json'), 'json'),
-                 (response(invalid_schema), 'schema_wrong_type'), (response(disconnected), 'roles')]
+                 (response(invalid_schema), 'schema_wrong_type'), (response(disconnected), 'schema_disconnected')]
         for output, suffix in cases:
             with self.subTest(suffix=suffix), patch('urllib.request.urlopen', side_effect=[output]) as http:
                 with self.assertRaises(ParticipationError) as caught:
@@ -232,7 +250,7 @@ class ControllerPrivacyRegression(unittest.IsolatedAsyncioTestCase):
         await self.controller.tick()
         pending = self.controller.pending
         outputs = outputs or [response(asdict(plan())), response({'text': 'Подожду такого же дропа'}),
-                              response({'allowed': True, 'reasons': []})]
+                              response({'allowed': True, 'reasons': [], 'context_allowed': True, 'context_reasons': []})]
         with patch('urllib.request.urlopen', side_effect=outputs) as http:
             function, args, kwargs = self.executor.call
             try:
@@ -254,11 +272,41 @@ class ControllerPrivacyRegression(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event['http_attempts'], (1, 1, 1))
         self.assertTrue(event['ai_attempted'])  # Only the publication reviewer.
         self.assertTrue(event['twitch_attempted'])
+        metadata = event['context_metadata']
+        for key in ('selector_ms', 'generator_ms', 'review_ms', 'ttl_left_ms', 'http_timeout_ms', 'creative_used'):
+            self.assertIs(type(metadata[key]), int)
+            self.assertGreaterEqual(metadata[key], 0)
+        self.assertEqual(metadata['creative_used'], 0)
+        self.assertEqual(metadata['basis_age_ms'], 5000)
+        self.assertEqual(metadata['http_timeout_ms'], 8000)
+        self.assertEqual(metadata['ttl_left_ms'], (self.settings.reply_ttl_seconds - 5) * 1000)
+        for value in (rows()[-1]['text'], CFG['AI_API_KEY'], CFG['AI_PROMPT'], 'Подожду такого же дропа'):
+            self.assertNotIn(value, str(event))
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(record['viewer_id'], rows()[-1]['user_id'])
         self.assertEqual(self.controller.recent_replies[-1]['user_id'], rows()[-1]['user_id'])
         await self.controller.tick()
         self.assertEqual(len(self.sent), 1)
+
+    async def test_schema_subdiagnostic_is_allowlisted_without_provider_details(self):
+        bad = dict(version=2, action='reply', basis=[20], target='', reason='reaction',
+                   intent='PRIVATE_PROVIDER_VALUE')
+        http, _, _, event = await self.execute([response(bad)])
+        self.assertEqual(http.call_count, 1)
+        self.assertIn('autonomous_selection_schema_missing_field', event['reasons'])
+        self.assertIn('schema_field_topic', event['reasons'])
+        self.assertNotIn('PRIVATE_PROVIDER_VALUE', str(event))
+
+    async def test_compact_plan_still_requires_full_publication_review(self):
+        data = dict(version=2, action='reply', basis=[20], target='@' + rows()[-1]['author'],
+                    reason='reaction', topic='дроп', intent='поздравить')
+        http, pending, record, event = await self.execute([
+            response(data), response({'text': 'Подожду такого же дропа'}),
+            response({'allowed': True, 'reasons': [], 'context_allowed': True, 'context_reasons': []})])
+        self.assertEqual(record['status'], 'sent')
+        self.assertEqual(event['http_attempts'], (1, 1, 1))
+        self.assertIn('compact_single', event['reasons'])
+        self.assertEqual(http.call_count, 3)
 
     async def test_preflight_block_consumes_zero_and_records_request_phase(self):
         http, pending, record, event = await self.execute(cfg=dict(AI_PROMPT=CONTACT))
@@ -294,6 +342,16 @@ class ControllerPrivacyRegression(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(event['ai_attempted'])
         self.assertFalse(self.sent)
         self.assertNotIn('private response', json.dumps(self.history.detail(record['id'])))
+
+    async def test_http_timeout_has_safe_detail_and_keeps_external_code(self):
+        failure = urllib.error.HTTPError(CFG['AI_CHAT_URL'], 504, 'private response', {}, io.BytesIO(b'private response'))
+        with closing(failure):
+            http, pending, record, event = await self.execute(outputs=[failure])
+        self.assertEqual(record['reason'], 'autonomous_selection_timeout')
+        self.assertIn('timeout_http', event['reasons'])
+        self.assertEqual(event['context_metadata']['http_timeout_ms'], 20000)
+        self.assertEqual(self.controller.next_check, self.now + 120)
+        self.assertNotIn('private response', str(event))
 
     async def test_analysis_limit_is_error_not_private_data(self):
         http, pending, record, event = await self.execute(cfg=dict(AI_PROMPT='['*20 + '0' + ']'*20))

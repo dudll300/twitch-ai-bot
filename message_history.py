@@ -9,6 +9,7 @@ from threading import RLock
 import time
 import uuid
 
+import app_version
 from ai_client import redact_secret
 from privacy import safe_history_text
 from irc import ModerationEvent
@@ -17,12 +18,16 @@ from recent_context import (PERSONAL_REPLY_SECONDS, PERSONAL_REPLY_LIMIT, PUBLIC
 
 STATUSES = {"generating", "generated", "sent", "preview", "silent", "skipped",
             "cancelled", "error", "send_error", "rejected"}
+REFUND_STATUSES = ("error", "send_error", "cancelled", "skipped", "generated", "generating")
 FIELDS = ("channel", "viewer", "viewer_id", "model", "action", "reason", "question",
-          "answer", "sent_text", "mode")
+          "answer", "sent_text", "mode", "redemption_id")
 SUMMARY = "seq, id, created, updated, kind, status, " + ", ".join(FIELDS)
 SECRET_FIELDS = {"api_key", "ai_api_key", "access_token", "refresh_token", "authorization",
                  "client_secret", "password"}
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    session TEXT PRIMARY KEY, started REAL NOT NULL, version TEXT NOT NULL, commit_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS records (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
     session TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
@@ -32,7 +37,7 @@ CREATE TABLE IF NOT EXISTS records (
     action TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
     question TEXT NOT NULL DEFAULT '', answer TEXT NOT NULL DEFAULT '',
     sent_text TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT '',
-    context TEXT, search TEXT NOT NULL DEFAULT ''
+    context TEXT, search TEXT NOT NULL DEFAULT '', redemption_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS records_kind_seq ON records(kind, seq);
 CREATE INDEX IF NOT EXISTS records_status_seq ON records(status, seq);
@@ -63,6 +68,8 @@ class MessageHistory:
         self.secrets = tuple(value for value in secrets if value)
         self.clock = clock
         self.session = uuid.uuid4().hex
+        self._started = clock()
+        self._commit_id = None
         self._lock = RLock()
         self._moderation_lock = RLock()
         self._moderation_flush_lock = RLock()
@@ -86,25 +93,39 @@ class MessageHistory:
             return [self.redact(item) for item in value]
         return value
 
+    @staticmethod
+    def _has_redemption_id(connection):
+        return any(row[1] == "redemption_id" for row in connection.execute("PRAGMA table_info(records)"))
+
     def _write(self, operation):
         # All callers execute this in a worker. A storage failure must not
         # change the bot's generation, delivery, reward or quota behavior.
         with self._lock:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self._commit_id is None:
+                    self._commit_id = app_version.build_id()
                 with closing(sqlite3.connect(self.path, timeout=2)) as connection:
                     connection.row_factory = sqlite3.Row
+                    connection.execute("PRAGMA synchronous=FULL")
                     if not self._ready:
                         connection.execute("PRAGMA journal_mode=WAL")
-                        connection.executescript(SCHEMA)
+                        # executescript commits any pending transaction first. Start
+                        # inside the script so DDL, migrations and data commit once.
+                        connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+                        if not self._has_redemption_id(connection):
+                            connection.execute("ALTER TABLE records ADD COLUMN redemption_id TEXT NOT NULL DEFAULT ''")
                         columns = {row[1] for row in connection.execute('PRAGMA table_info(safety_events)')}
                         for name, definition in (('http_attempts', "TEXT"), ('twitch_attempted', 'INTEGER'), ('context_metadata', 'TEXT')):
                             if name not in columns:
                                 connection.execute(f'ALTER TABLE safety_events ADD COLUMN {name} {definition}')
-                        self._ready = True
-                    connection.execute("PRAGMA synchronous=FULL")
                     with connection:
+                        if not self._ready:
+                            connection.execute("INSERT OR IGNORE INTO sessions(session,started,version,commit_id) "
+                                               "VALUES (?,?,?,?)", (self.session, self._started, app_version.VERSION,
+                                                                     self._commit_id))
                         result = operation(connection)
+                    self._ready = True
                 self._warned = False
                 return result
             except (OSError, sqlite3.Error, ValueError, TypeError):
@@ -137,7 +158,7 @@ class MessageHistory:
             raise ValueError('Unknown safety scenario')
         if review.status not in {'allowed', 'local_allowed', 'blocked', 'error', 'cancelled'}:
             raise ValueError('Unknown safety status')
-        stage = review.stage if review.stage in {'question', 'answer', 'ai_review', 'publication',
+        stage = review.stage if review.stage in {'question', 'answer', 'ai_review', 'context_review', 'publication',
             'selector_request', 'selector_response', 'generator_request', 'generator_response',
             'review_request', 'review_response'} else 'answer'
         reasons = [code for code in review.reasons if code in REASON_NAMES]
@@ -149,6 +170,16 @@ class MessageHistory:
             metadata = {key: value for key, value in review.context_metadata
                         if key in {'reward_pairs', 'autonomous_replies', 'truncated'}
                         and type(value) in (int, bool) and 0 <= value <= 10}
+            if scenario != 'reward':
+                metadata.update({key: min(value, 65535) for key, value in review.context_metadata
+                                 if key in {'new_messages', 'candidates', 'backoff', 'ttl_skips', 'quota_skips'}
+                                 and type(value) is int and value >= 0})
+                metadata.update({key: min(value, 2_147_483_647) for key, value in review.context_metadata
+                                 if key in {'selector_ms', 'generator_ms', 'review_ms', 'ttl_left_ms',
+                                            'http_timeout_ms', 'basis_age_ms'}
+                                 and type(value) is int and value >= 0})
+                metadata.update({key: value for key, value in review.context_metadata
+                                 if key == 'creative_used' and type(value) is int and value in (0, 1)})
             connection.execute('INSERT INTO safety_events(time,scenario,record_id,status,stage,reasons,ai_attempted,model,seconds,policy_version,http_attempts,twitch_attempted,context_metadata) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (self.clock(), scenario, record_id, review.status, stage, json.dumps(reasons),
                  int(review.ai_attempted), model, review.seconds, review.policy_version[:64],
@@ -158,23 +189,27 @@ class MessageHistory:
             connection.execute('DELETE FROM safety_events WHERE seq NOT IN (SELECT seq FROM safety_events ORDER BY seq DESC LIMIT 200)')
         return self._write(insert)
 
+    @staticmethod
+    def _normalize_safety_row(row):
+        item = dict(row)
+        item['reasons'] = tuple(json.loads(item['reasons']))
+        item['context_metadata'] = json.loads(item['context_metadata']) if item.get('context_metadata') is not None else None
+        item['http_attempts'] = tuple(json.loads(item['http_attempts'])) if item.get('http_attempts') is not None else None
+        item['twitch_attempted'] = bool(item['twitch_attempted']) if item.get('twitch_attempted') is not None else None
+        # Older reward events wrote default zeros without a transport trace.
+        # Correct the read view, preserving the database bytes unchanged.
+        if item['scenario'] == 'reward' and item['http_attempts'] == (0, 0, 0) and item['context_metadata'] is None:
+            item['http_attempts'] = None
+            item['twitch_attempted'] = None
+        return item
+
     def safety_recent(self, limit=20):
         def select(connection):
             if connection is None or not connection.execute("SELECT 1 FROM sqlite_master WHERE name='safety_events'").fetchone():
                 return []
-            rows = [dict(row) for row in connection.execute('SELECT * FROM safety_events ORDER BY seq DESC LIMIT ?',
-                    (max(1, min(int(limit), 200)),))]
-            for row in rows:
-                row['reasons'] = tuple(json.loads(row['reasons']))
-                row['context_metadata'] = json.loads(row['context_metadata']) if row.get('context_metadata') is not None else None
-                row['http_attempts'] = tuple(json.loads(row['http_attempts'])) if row.get('http_attempts') is not None else None
-                row['twitch_attempted'] = bool(row['twitch_attempted']) if row.get('twitch_attempted') is not None else None
-                # Older reward events wrote default zeros without a transport trace.
-                # Correct the read view, preserving the database bytes unchanged.
-                if row['scenario'] == 'reward' and row['http_attempts'] == (0, 0, 0) and row['context_metadata'] is None:
-                    row['http_attempts'] = None
-                    row['twitch_attempted'] = None
-            return rows
+            return [self._normalize_safety_row(row) for row in connection.execute(
+                'SELECT * FROM safety_events ORDER BY seq DESC LIMIT ?',
+                (max(1, min(int(limit), 200)),))]
         return self._read(select)
 
     def add(self, kind, status, *, context=None, **values):
@@ -220,6 +255,7 @@ class MessageHistory:
             if context is not None:
                 stored_context = json.dumps(self.redact(context), ensure_ascii=False, allow_nan=False)
             if (new_status in ("silent", "rejected", "error") or merged["action"] == "silent"
+                    or (row["kind"] == "autonomous" and new_status in ("skipped", "cancelled"))
                     or values.get("reason") == "moderation_cancelled"):
                 stored_context = None
             connection.execute(
@@ -241,9 +277,26 @@ class MessageHistory:
                 connection.row_factory = sqlite3.Row
                 if cancel is not None:
                     connection.set_progress_handler(lambda: int(cancel.is_set()), 1000)
+                # A rolled-back first write can leave an empty SQLite file.
+                if not connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                    return operation(None)
                 return operation(connection)
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             raise HistoryReadError("Не удалось прочитать историю. Проверьте папку с данными; исходный файл сохранён.") from exc
+
+    def recent_redemption_ids(self, limit=1000):
+        """Return unique IDs oldest first, for FIFO eviction by RewardListener."""
+        def select(connection):
+            if connection is None or limit <= 0 or not self._has_redemption_id(connection):
+                return []
+            ids = {}
+            for row in connection.execute("SELECT redemption_id FROM records WHERE kind='reward' "
+                                          "AND redemption_id!='' ORDER BY seq DESC"):
+                ids[row[0]] = None
+                if len(ids) >= limit:
+                    break
+            return list(reversed(ids))
+        return self._read(select)
 
     def page(self, *, kind="", status="", search="", before=None, limit=50, cancel=None, session=""):
         limit = max(1, min(int(limit), 100))
@@ -258,6 +311,9 @@ class MessageHistory:
             clauses.append("status IN ('generated', 'generating', 'skipped', 'cancelled')")
         elif status == "errors":
             clauses.append("status IN ('error', 'send_error')")
+        elif status == "refund_check":
+            clauses.append("kind='reward' AND status IN (" + ",".join("?" for _ in REFUND_STATUSES) + ")")
+            args.extend(REFUND_STATUSES)
         elif status:
             clauses.append("status=?")
             args.append(status)
@@ -267,15 +323,57 @@ class MessageHistory:
         if before is not None:
             clauses.append("seq < ?")
             args.append(int(before))
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
 
         def select(connection):
             if connection is None:
                 return {"rows": [], "more": False}
+            has_redemption = self._has_redemption_id(connection)
+            query_clauses = list(clauses)
+            if status == "refund_check" and has_redemption:
+                query_clauses.append(
+                    "(redemption_id='' OR NOT EXISTS (SELECT 1 FROM records delivered "
+                    "WHERE delivered.kind='reward' AND delivered.redemption_id=records.redemption_id "
+                    "AND delivered.status='sent'))")
+            query_where = " WHERE " + " AND ".join(query_clauses) if query_clauses else ""
+            columns = SUMMARY if has_redemption else SUMMARY.replace("redemption_id", "'' AS redemption_id")
             rows = [dict(row) for row in connection.execute(
-                "SELECT " + SUMMARY + " FROM records" + where + " ORDER BY seq DESC LIMIT ?",
+                "SELECT " + columns + " FROM records" + query_where + " ORDER BY seq DESC LIMIT ?",
                 (*args, limit + 1))]
             return {"rows": rows[:limit], "more": len(rows) > limit}
+        return self._read(select, cancel)
+
+    def sessions(self, *, limit=50, cancel=None):
+        limit = max(1, min(int(limit), 200))
+        def select(connection):
+            if connection is None:
+                return []
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'").fetchone():
+                return []
+            has_sessions = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").fetchone()
+            if has_sessions:
+                rows = connection.execute("""
+                    SELECT r.session AS session,
+                           COALESCE(s.started, MIN(r.created)) AS started,
+                           COALESCE(s.version, '') AS version,
+                           COALESCE(s.commit_id, '') AS commit_id,
+                           COUNT(*) AS count,
+                           MAX(r.seq) AS last_seq
+                    FROM records r
+                    LEFT JOIN sessions s ON s.session = r.session
+                    GROUP BY r.session
+                    ORDER BY last_seq DESC
+                    LIMIT ?
+                """, (limit,))
+            else:
+                rows = connection.execute("""
+                    SELECT session, MIN(created) AS started, '' AS version, '' AS commit_id,
+                           COUNT(*) AS count, MAX(seq) AS last_seq
+                    FROM records
+                    GROUP BY session
+                    ORDER BY last_seq DESC
+                    LIMIT ?
+                """, (limit,))
+            return [dict(row) for row in rows]
         return self._read(select, cancel)
 
     def detail(self, record_id, *, cancel=None):
@@ -286,9 +384,17 @@ class MessageHistory:
             if row is None:
                 return None
             result = dict(row)
+            result.setdefault("redemption_id", "")
             result["context"] = json.loads(result["context"]) if result["context"] else None
             result["events"] = [dict(event) for event in connection.execute(
                 "SELECT time, status, note FROM events WHERE record_id=? ORDER BY seq", (record_id,))]
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='safety_events'").fetchone():
+                result["safety_events"] = [
+                    self._normalize_safety_row(item) for item in connection.execute(
+                        "SELECT * FROM safety_events WHERE record_id=? ORDER BY seq", (record_id,))
+                ]
+            else:
+                result["safety_events"] = []
             return result
         return self._read(select, cancel)
 

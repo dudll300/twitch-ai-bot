@@ -20,6 +20,47 @@ class BotTests(unittest.TestCase):
     def setUp(self):
         stub_reviews(self)
 
+    def test_reward_models_share_deadline_at_http_boundary(self):
+        cfg = {"AI_MODEL": "primary", "AI_FALLBACK_MODELS": "backup,last",
+               "AI_API_KEY": "test-key", "AI_CHAT_URL": "https://example.test/chat"}
+        now = 100.0
+        attempts = []
+
+        def timeout(request, timeout):
+            nonlocal now
+            attempts.append((json.loads(request.data)["model"], timeout))
+            now += timeout
+            raise TimeoutError()
+
+        with patch.object(bot.time, "monotonic", side_effect=lambda: now), \
+                patch.object(bot.urllib.request, "urlopen", side_effect=timeout), patch("builtins.print"):
+            with self.assertRaisesRegex(RuntimeError, "время.*награду"):
+                bot.AIModelRouter().ask(cfg, "viewer", "Вопрос")
+        self.assertEqual(attempts, [("primary", 20), ("backup", 15)])
+
+    def test_expired_reward_never_starts_another_model(self):
+        with patch.object(bot, "call_ai") as call:
+            with self.assertRaisesRegex(RuntimeError, "время.*награду"):
+                bot.AIModelRouter().ask({"AI_MODEL": "primary"}, "viewer", "Вопрос", deadline=0)
+        call.assert_not_called()
+
+    def test_late_reward_success_never_reaches_generation_callback(self):
+        generated = Mock()
+        now = 0.0
+
+        def late_answer(*args, **kwargs):
+            nonlocal now
+            now += bot.REWARD_TOTAL_TIMEOUT_SECONDS + 1
+            return "Поздний ответ"
+
+        with patch.object(bot.time, "monotonic", side_effect=lambda: now), \
+                patch.object(bot, "call_ai", side_effect=late_answer) as call:
+            with self.assertRaisesRegex(RuntimeError, "время.*награду"):
+                bot.AIModelRouter().ask({"AI_MODEL": "primary", "AI_FALLBACK_MODELS": "backup"},
+                                        "viewer", "Вопрос", on_answer=generated)
+        call.assert_called_once()
+        generated.assert_not_called()
+
     def test_reward_events_only_and_history_per_viewer(self):
         async def scenario():
             instance = bot.Bot.__new__(bot.Bot)
@@ -174,7 +215,7 @@ class BotTests(unittest.TestCase):
         attempts = []
         primary_calls = 0
 
-        def fake_call_ai(_cfg, _user, _question, _memory, _user_id, model, history):
+        def fake_call_ai(_cfg, _user, _question, _memory, _user_id, model, history, before_request=None):
             nonlocal primary_calls
             attempts.append(model)
             if model == bot.AI_MODEL:
@@ -208,7 +249,7 @@ class BotTests(unittest.TestCase):
         cfg = {"AI_MODEL": bot.AI_MODEL, "AI_FALLBACK_MODELS": ",".join(bot.AI_FALLBACK_MODELS)}
         attempts = []
 
-        def fake_call_ai(_cfg, _user, _question, _memory, _user_id, model, history):
+        def fake_call_ai(_cfg, _user, _question, _memory, _user_id, model, history, before_request=None):
             attempts.append(model)
             if model != "deepseek-v4-flash":
                 raise bot.TemporaryAIError("HTTP 503")

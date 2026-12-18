@@ -61,7 +61,16 @@ def main():
                     assert QFontInfo(editor.empty_copy.font()).family() == "Nunito"
                     assert editor.empty_copy.font().weight() >= 600
                     nav = window.nav_buttons[gui.PAGE_VIEWERS]
-                    assert abs(nav.mapTo(window, nav.rect().center()).x() - 37) <= 3
+                    assert bool(nav.text()) == (size.width() == 1240)
+                    if nav.text():
+                        window.menu_button.click()
+                        QTest.qWait(50)
+                        assert not nav.text()
+                    assert abs(nav.mapTo(window, nav.rect().center()).x() - 37) <= 3, (size, nav.geometry(), window.sidebar.width())
+                    if size.width() == 1240:
+                        window.menu_button.click()
+                        app.processEvents()
+                        assert nav.text() == nav.accessibleName()
             # The empty-state action leads to a real draft, using the existing flow.
             window.resize(1240, 860)
             window._navigate(gui.PAGE_VIEWERS)
@@ -93,14 +102,15 @@ def main():
             row.button.setChecked(False)
             window.animations_control.setChecked(False)
             assert not row.content.isVisible() and row.reveal.maximumHeight() == 0
-            # Inner tab transitions also settle to crisp native controls.
+            # Only the tab indicator animates.
             window.settings_tabs.setCurrentIndex(0)
             window.animations_control.setChecked(True)
             window.settings_tabs.setCurrentIndex(2)
             QTest.qWait(30)
-            assert window.settings_tabs._page_transition.isVisible()
-            QTest.qWait(400)
-            assert not window.settings_tabs._page_transition.isVisible()
+            assert row.button.isVisible() and not window.channel.isVisible()
+            assert window.settings_tabs.tabBar()._motion.state() == QAbstractAnimation.Running
+            QTest.qWait(750)
+            assert window.settings_tabs.tabBar()._motion.state() == QAbstractAnimation.Stopped
             window.animations_control.setChecked(False)
             # Star animation is local and pauses in every required state.
             header = window.orbit_header

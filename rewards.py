@@ -21,6 +21,7 @@ from ai_client import http_error_detail
 API_URL = "https://api.twitch.tv/helix"
 WEBSOCKET_URL = "wss://eventsub.wss.twitch.tv/ws"
 REWARD_TITLE = "Вопрос ИИ"
+REDEMPTION_CACHE_LIMIT = 1000
 
 
 class SubscriptionRevokedError(RuntimeError):
@@ -116,7 +117,7 @@ class RewardListener:
     def _remember_redemption(self, redemption_id: str) -> bool:
         if redemption_id in self.seen_ids:
             return False
-        if len(self.recent_ids) >= 1000:
+        if len(self.recent_ids) >= REDEMPTION_CACHE_LIMIT:
             self.seen_ids.remove(self.recent_ids.popleft())
         self.recent_ids.append(redemption_id)
         self.seen_ids.add(redemption_id)
@@ -189,7 +190,8 @@ class RewardListener:
             try:
                 await self._listen(await self._token())
                 print("EventSub отключился; повтор через 5 секунд.", flush=True)
-            except (OSError, TimeoutError, ConnectionClosed, InvalidHandshake) as exc:
+            # Before Python 3.11 asyncio.TimeoutError is not a subclass of TimeoutError.
+            except (OSError, TimeoutError, asyncio.TimeoutError, ConnectionClosed, InvalidHandshake) as exc:
                 reason = str(exc) if isinstance(exc, TemporaryTwitchError) else type(exc).__name__
                 print(f"Соединение EventSub прервано: {reason}; повтор через 5 секунд.", flush=True)
             await asyncio.sleep(5)

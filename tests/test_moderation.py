@@ -128,6 +128,37 @@ class ModerationPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         self.assertFalse(self.executor.futures)
 
+    async def test_deletion_during_initial_history_write_cancels_snapshot(self):
+        entered, release = Event(), Event()
+        def insert(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return 'record'
+        store = Mock()
+        store.add.side_effect = insert
+        self.controller.history_store = store
+        self.controller.receive(line('b', '2', 'other', 'Играю на другом сервере'))
+        task = asyncio.create_task(self.start())
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+            self.controller.receive(clear())
+        finally:
+            release.set()
+        await task
+        self.assertFalse(self.executor.futures)
+        store.update.assert_called_once_with('record', 'cancelled', reason='moderation_cancelled',
+                                             sent_text='', answer='', context=None)
+        store.safety_event.assert_called_once()
+
+    def test_reward_snapshot_matches_published_text_without_sqlite(self):
+        from recent_context import for_reward
+        self.controller.remember_reply('Ответ про босса.', target='viewer', source='reward', user_id='1')
+        rows = self.controller.reward_reply_snapshot()
+        context = for_reward(None, rows, 'channel', 'other', '2', self.now,
+                             question='Почему ты так ответил @viewer?')
+        self.assertEqual([item['text'] for item in context], ['@viewer Ответ про босса.'])
+        self.assertEqual(self.controller.recent_replies[0]['text'], 'Ответ про босса.')
+
     async def test_mid_selector_and_generator_cancel_late_result_and_next_stage(self):
         for mode in ("publish", "preview"):
             self.controller.settings = replace(self.controller.settings, mode=mode)
@@ -212,23 +243,31 @@ class ModerationPipelineTests(unittest.IsolatedAsyncioTestCase):
             self.executor.kwargs[-1]["before_request"]()
             sequence = pending.messages[-1]["sequence"]
             pending.future.set_result(Decision("reply", f"Победа уже близко, попытка {budget}!", "viewer", (sequence,), "reaction"))
-            with patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"choices":[{"message":{"content":"{\\"allowed\\":true,\\"reasons\\":[]}"}}]}')) as network:
+            review_response = io.BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(
+                {"allowed": True, "reasons": [], "context_allowed": True, "context_reasons": []})}}]}).encode())
+            with patch("urllib.request.urlopen", return_value=review_response) as network:
                 await self.controller.tick()
             self.assertEqual(len(self.controller.requests), budget)
             self.assertEqual(network.call_count, 1 if budget == 3 else 0)
             self.assertEqual(self.sender.call_count, 1)  # Only the budget=3 candidate.
 
-    async def test_deletion_during_preview_history_write_prevents_display_and_quota(self):
+    async def test_deletion_during_last_preview_write_prevents_display_and_quota(self):
         auto.save_settings(self.root / "autonomous.json", replace(self.controller.settings, mode="preview"))
         self.controller.refresh()
         self.controller.receive(line())
         pending = await self.start()
-        pending.future.set_result(Decision("reply", "Поздравляю!", "viewer", (1,), "reaction"))
-        async def finish(pending, status, **kwargs):
-            if status == "preview":
+        basis = (pending.messages[-1]["sequence"],)
+        pending.future.set_result(Decision("reply", "Поздравляю!", "viewer", basis, "reaction"))
+        write = self.controller.write_quota
+        def moderated_write(quota, requests, text):
+            write(quota, requests, text)
+            if quota:
                 self.controller.receive(clear())
-        with patch("autonomous.review_candidate", side_effect=lambda cfg, model, text, **kw: SafetyReview("allowed", text)), patch.object(self.controller, "finish_history", side_effect=finish):
+        with patch("autonomous.review_candidate", side_effect=lambda cfg, model, text, **kw: SafetyReview("allowed", text)), \
+                patch.object(self.controller, "write_quota", side_effect=moderated_write) as writes:
             await self.controller.tick()
+        self.assertEqual(writes.call_count, 2)  # Reservation followed by rollback.
+        self.assertEqual(self.events[-1]["reason"], "moderation_cancelled")
         self.assertFalse(self.controller.quota)
         self.assertFalse(any(event["status"] == "preview" for event in self.events))
 
@@ -237,6 +276,56 @@ class ModerationPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.controller.buffer.messages.clear()
         self.controller.receive(clear())
         self.assertFalse(self.controller.recent_replies)
+
+    def remember_old_reply(self):
+        self.controller.remember_reply("Старый ответ", target="former", user_id="9", source_rows=(
+            dict(sequence=90, message_id="old", author="source", user_id="8", text="Старый вопрос"),))
+
+    async def test_moderating_copied_reply_after_eviction_cancels_pending_request(self):
+        self.remember_old_reply()
+        pending = await self.start()
+        self.assertEqual(self.executor.kwargs[-1]["recent_replies"][0]["text"], "Старый ответ")
+        self.controller.recent_replies.clear()
+        self.controller.receive(clear("unknown"))
+        self.assertFalse(pending.cancel.is_set())
+        self.controller.receive(clear("old"))
+        self.assertTrue(pending.cancel.is_set())
+        with self.assertRaises(RequestCancelled):
+            self.executor.kwargs[-1]["before_request"]()
+        self.assertFalse(self.controller.requests)
+
+    async def test_clearing_source_author_while_preparing_stops_submission(self):
+        self.remember_old_reply()
+        store = self.controller.history_store = Mock()
+        def insert(*args, **kwargs):
+            self.controller.recent_replies.clear()
+            self.controller.receive("@target-user-id=8 :tmi.twitch.tv CLEARCHAT #channel :renamed")
+            return "record"
+        store.add.side_effect = insert
+        self.assertIsNone(await self.start())
+        self.assertFalse(self.executor.futures)
+        self.assertEqual(store.update.call_args.kwargs["reason"], "moderation_cancelled")
+
+    async def test_clearing_target_of_copied_reply_during_review_prevents_publication(self):
+        self.remember_old_reply()
+        pending = await self.start()
+        pending.future.set_result(Decision("reply", "Поздравляю!", "viewer", (1,), "reaction"))
+        def review(cfg, model, text, **kwargs):
+            self.controller.recent_replies.clear()
+            self.controller.receive(":tmi.twitch.tv CLEARCHAT #channel :FORMER")
+            return SafetyReview("allowed", text)
+        with patch("autonomous.review_candidate", side_effect=review):
+            await self.controller.tick()
+        self.sender.assert_not_called()
+        self.assertTrue(pending.cancel.is_set())
+
+    async def test_clearing_reward_recipient_by_id_invalidates_copied_answer(self):
+        self.controller.remember_reply("Ответ", target="former", source="reward", user_id="9", question="Вопрос")
+        pending = await self.start()
+        self.controller.receive("@target-user-id=8 :tmi.twitch.tv CLEARCHAT #channel :former")
+        self.assertFalse(pending.cancel.is_set())
+        self.controller.receive("@target-user-id=9 :tmi.twitch.tv CLEARCHAT #channel :renamed")
+        self.assertTrue(pending.cancel.is_set())
 
     async def test_expiry_during_evaluation_keeps_attempt_but_never_publishes(self):
         pending = await self.start()
@@ -310,6 +399,43 @@ class PublicationIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def test_cancel_during_rate_limit_stops_write(self):
+        delivery = bot.RewardDelivery('viewer', '1')
+        self.bot.deliveries['redeem'] = delivery
+        self.bot.last_sent = bot.time.monotonic()
+        async def moderate(delay):
+            delivery.cancel.set()
+        with patch('bot.call_ai', return_value='Попробуй другую тактику.'), patch('bot.asyncio.sleep', side_effect=moderate):
+            await self.worker()
+        self.writer.write.assert_not_called()
+        self.assertFalse(self.bot.histories)
+        self.assertEqual(self.bot.history.page()['rows'][0]['status'], 'cancelled')
+
+    async def test_moderation_during_successful_drain_preserves_status_not_memory(self):
+        delivery = bot.RewardDelivery('viewer', '1')
+        self.bot.deliveries['redeem'] = delivery
+        self.writer.drain.side_effect = delivery.cancel.set
+        with patch('bot.call_ai', return_value='Попробуй другую тактику.'):
+            await self.worker()
+        self.writer.write.assert_called_once()
+        self.assertFalse(self.bot.histories)
+        row = self.bot.history.page()['rows'][0]
+        self.assertEqual(row['status'], 'sent')
+        self.assertEqual(row['reason'], 'moderation_cancelled')
+
+    async def test_moderation_during_drain_does_not_claim_failed_delivery(self):
+        delivery = bot.RewardDelivery('viewer', '1')
+        self.bot.deliveries['redeem'] = delivery
+        async def disconnect():
+            delivery.cancel.set()
+            raise OSError('fixture')
+        self.writer.drain.side_effect = disconnect
+        with patch('bot.call_ai', return_value='Попробуй другую тактику.'):
+            await self.worker()
+        self.writer.write.assert_called_once()
+        self.assertFalse(self.bot.histories)
+        self.assertNotEqual(self.bot.history.page()['rows'][0]['status'], 'sent')
 
     async def test_reward_local_block_cannot_fallback_regenerate_spend_card_or_store_candidate(self):
         bundle = self.bot.local_context.bundle(self.bot.local_context.snapshot(), "")

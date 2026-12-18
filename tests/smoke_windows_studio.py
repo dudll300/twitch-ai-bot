@@ -9,15 +9,41 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from PySide6.QtCore import QSize
-from PySide6.QtGui import QFont, QFontDatabase
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QPoint, QSize
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage
+from PySide6.QtWidgets import QApplication, QFrame, QMessageBox
 from PySide6.QtTest import QTest
 
 import gui
-from runtime_events import UiEventEmitter
+from runtime_events import AUTONOMOUS_WAIT_REASONS, UiEventEmitter
+from studio_dashboard import AUTO_WAIT_NAMES
 from gui_theme import apply_theme, PALETTES
 from ui_state import load_ui_state
+
+
+def check_first_paint(window, theme):
+    """Sample actual QSS gradients in the backing store after showing a hidden page."""
+    expected = QColor(PALETTES[theme]["panelTop"])
+    checked = 0
+    for card in window.pages.currentWidget().findChildren(QFrame, "card"):
+        offset = QPoint(15, 15)
+        if not card.isVisible() or not card.visibleRegion().contains(offset):
+            continue
+        point = card.mapTo(window, offset)
+        image = window.screen().grabWindow(window.winId(), point.x(), point.y(), 1, 1).toImage()
+        if image.isNull() and QApplication.platformName() == "offscreen":
+            # At fractional DPI Qt's offscreen grab can clip physical pixels at
+            # the logical window edge. Sample the same frame without repainting.
+            frame = window.backingStore().paintDevice()
+            assert isinstance(frame, QImage)
+            color = frame.pixelColor(point * frame.devicePixelRatioF())
+        else:
+            assert not image.isNull()
+            color = image.pixelColor(0, 0)
+        assert max(abs(a - b) for a, b in zip(color.getRgb(), expected.getRgb())) <= 22, (
+            window.pages.currentIndex(), point, theme, color.name(), expected.name())
+        checked += 1
+    assert checked, ("No visible card to verify", window.pages.currentIndex())
 
 
 def main():
@@ -81,6 +107,14 @@ def main():
             assert (root / ".env").read_bytes() == before_env
             assert (root / "profiles.json").read_bytes() == before_profiles
             assert window._pending_restart
+            for size in (QSize(800, 480), QSize(1240, 860)):
+                window.resize(size)
+                app.processEvents()
+                assert window.size() == size
+                assert window.restart_button.isVisible() and window.stop_button.isVisible()
+                for widget in (window.brand_label, window.restart_button, window.stop_button):
+                    assert window.rect().contains(widget.mapTo(window, widget.rect().bottomRight()))
+                assert window.brand_label.width() >= window.brand_label.fontMetrics().horizontalAdvance(gui.app_title())
             window.autonomous_page.autonomous_prompt.setPlainText("Самостоятельный черновик")
             with patch.object(gui, "russian_question", return_value=QMessageBox.Cancel) as question:
                 window.close()
@@ -127,6 +161,51 @@ def main():
             window._append_log(lines[-1])
             emitter.emit("ai", state="success", model=window.model.currentText())
             window._append_log(lines[-1])
+            emitter.emit("settings", section="autonomous", version=window.autonomous_page.revision)
+            window._append_log(lines[-1])
+            emitter.emit("settings", section="safety", version=window.safety_page.applied.version)
+            window._append_log(lines[-1])
+            emitter.emit("settings", section="context", version=window.local_context_page.saved.revision)
+            window._append_log(lines[-1])
+            emitter.emit("autonomous", enabled=False, mode="preview", requests_used=2, requests_limit=30,
+                         replies_used=1, replies_limit=8, last_status="silent", last_reason="no_reason",
+                         wait_reason="disabled")
+            window._append_log(lines[-1])
+            # Verify honest live-apply footer states across all three live sections.
+            for page_idx in (gui.PAGE_AUTONOMOUS, gui.PAGE_SAFETY, gui.PAGE_LOCAL_CONTEXT):
+                window._navigate(page_idx)
+                assert window.save_hint.text() == "Используется ботом", (page_idx, window.save_hint.text())
+            # Dashboard quick mode toggle preserves unsaved autonomous drafts and rolls back on write error.
+            window._navigate(gui.PAGE_ACTIVITY)
+            assert "AI-запросы за час: 2 / 30" in window.dashboard.participation_quota.text()
+            assert "Последнее решение: промолчал · нет повода" in window.dashboard.participation_quota.text()
+            assert "Режим выключен" in window.dashboard.participation_quota.text()
+            assert window.dashboard.states["chat"].isVisible()
+            window.autonomous_page.autonomous_prompt.setPlainText("Черновик при переключении с эфира")
+            with patch("autonomous_gui.save_settings", side_effect=OSError("disk full")):
+                window.dashboard.auto_mode_control.setCurrentIndex(window.dashboard.auto_mode_control.findData("preview"))
+            assert window.dashboard.auto_mode_control.currentData() == "off"
+            assert not window.autonomous_page.saved.enabled
+            assert window.autonomous_page.autonomous_prompt.toPlainText() == "Черновик при переключении с эфира"
+            window.dashboard.auto_mode_control.setCurrentIndex(window.dashboard.auto_mode_control.findData("preview"))
+            assert not window.notice.isVisible()
+            assert window.autonomous_page.saved.enabled and window.autonomous_page.saved.mode == "preview"
+            assert window.autonomous_page.autonomous_prompt.toPlainText() == "Черновик при переключении с эфира"
+            window._navigate(gui.PAGE_AUTONOMOUS)
+            assert window.save_hint.text() == "Черновик"
+            window._revert_section(gui.PAGE_AUTONOMOUS)
+            assert window.save_hint.text() == "Сохранено · ожидается применение", window.save_hint.text()
+            emitter.emit("settings", section="autonomous", version=window.autonomous_page.revision)
+            window._append_log(lines[-1])
+            assert window.save_hint.text() == "Используется ботом", window.save_hint.text()
+            window.dashboard.auto_mode_control.setCurrentIndex(window.dashboard.auto_mode_control.findData("off"))
+            emitter.emit("settings", section="autonomous", version=window.autonomous_page.revision)
+            window._append_log(lines[-1])
+            window.autonomous_page.push_event({"time": "23:30:10", "status": "silent", "action": "silent", "reason": "no_reason"})
+            assert window.autonomous_page.entries_list.count() == 1
+            window.autonomous_page.clear_events()
+            assert window.autonomous_page.entries_list.count() == 0
+            window._navigate(gui.PAGE_ACTIVITY)
             for phase, size in (("queued", 1), ("started", 0), ("finished", 0)):
                 emitter.emit("queue", phase=phase, size=size)
                 window._append_log(lines[-1])
@@ -134,23 +213,48 @@ def main():
             window._append_log(lines[-1])
             window.dashboard.store.session = window._runtime.session
             window.dashboard.store.add("reward", "sent", viewer="demo_viewer", question="Как пройти этот момент?", answer="Попробуй дождаться паузы после атаки и зайти сбоку.", sent_text="@demo_viewer попробуй дождаться паузы после атаки и зайти сбоку.")
+            # A read started on navigation can still contain the empty session.
+            window.dashboard._cancel_read()
             window.dashboard.refresh()
-            QTest.qWait(120)
-            window.history_page.refresh(reset=True)
-            for theme in ("dark", "light"):
+            for _ in range(100):
+                if window.dashboard.conversation.count():
+                    break
+                QTest.qWait(20)
+            assert window.dashboard.conversation.count() == 2
+            emitter.emit("autonomous", enabled=True, wait_reason="min_authors")
+            window._append_log(lines[-1])
+            assert "Реплики: 1/8 · Ждёт других авторов" in window.dashboard.participation_quota.text()
+            assert "Последнее решение: промолчал · нет повода" in window.dashboard.participation_quota.text()
+            for theme in ("light", "dark"):
                 window.theme_control.setCurrentIndex(window.theme_control.findData(theme))
                 for size_name, size in (("wide", QSize(1240, 860)), ("compact", QSize(800, 480))):
                     window.resize(size)
                     for index in range(len(gui.PAGES)):
                         window._navigate(index)
-                        QTest.qWait(window._transition._motion.duration() + 80)
+                        assert window.pages.widget(index).isVisible()
                         app.processEvents()
+                        check_first_paint(window, theme)
+                        if index == gui.PAGE_ACTIVITY and size_name == "wide":
+                            dashboard = window.dashboard
+                            viewport = dashboard.scroll.viewport()
+                            quota = dashboard.participation_quota
+                            assert AUTO_WAIT_NAMES.keys() == AUTONOMOUS_WAIT_REASONS
+                            assert "Ждёт других авторов" in quota.text().splitlines()[0]
+                            for reason in AUTO_WAIT_NAMES.values():
+                                line = quota.text().splitlines()[0].replace("Ждёт других авторов", reason)
+                                assert quota.fontMetrics().horizontalAdvance(line) <= quota.width(), (theme, line, quota.width())
+                            for control in (dashboard.conversation, dashboard.auto_mode_control, dashboard.participation_quota):
+                                bounds = control.rect().translated(control.mapTo(viewport, QPoint()))
+                                assert control.isVisible() and viewport.rect().contains(bounds), (theme, bounds, viewport.rect())
                         assert window.width() <= size.width(), (theme, size_name, index, window.width())
                         assert window.height() <= size.height(), (theme, size_name, index, window.height())
+                        if size_name == "compact":
+                            assert not window._side_scroll.verticalScrollBar().isVisible(), (theme, index, "Compact rail overflowed")
                         for action in (window.start_button, window.stop_button, window.restart_button):
                             if action.isVisible():
                                 assert action.geometry().right() <= action.parentWidget().width()
                         if "--screenshots" in sys.argv:
+                            QTest.qWait(750)
                             window.grab().save(str(shots / f"{theme}-{size_name}-{index}.png"))
             with patch.object(gui, "russian_question", return_value=QMessageBox.Discard):
                 window.close()

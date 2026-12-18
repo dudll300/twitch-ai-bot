@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication
 
 import gui
 from message_history import MessageHistory
+from safety import SafetyReview
 
 
 def wait_for(predicate, message, seconds=5):
@@ -70,15 +71,54 @@ def main():
                 "basis": [1], "intent": "Коротко поздравить с победой",
                 "request_messages": [{"role": "system", "content": "Отвечай дружелюбно. private-key"}]})
         store.update(preview, "preview")
-        silent = store.add("autonomous", "silent", action="silent", reason="no_reason")
+        store.safety_event("preview", SafetyReview("allowed", "", (), stage="review_response",
+            ai_attempted=True, model="provider/model", seconds=1.15, http_attempts=(1, 1, 1),
+            twitch_attempted=False, context_metadata=(("selector_ms", 310), ("generator_ms", 540), ("creative_used", 0))),
+            record_id=preview)
+        silent = store.add("autonomous", "silent", action="silent", reason="streamer_request")
+        second_store = MessageHistory(root, clock=lambda: now + 60)
+        second_rec = second_store.add("reward", "sent", viewer="second_viewer", question="Запуск номер два?",
+                                      answer="Да, второй запуск.", sent_text="@second_viewer Да, второй запуск.")
         window = window_at(root)
         page = window.history_page
         assert window.nav_buttons[gui.PAGE_HISTORY].accessibleName() == "История"
-        wait_for(lambda: not page._loading and page._detail_id == silent, "Initial history did not load")
+        wait_for(lambda: not page._loading and page._detail_id == second_rec, "Initial history did not load")
         assert page.entries.count() == 50
+        assert "Нет диагностических данных" in page.diagnostics.text()
+        assert page.session_filter.count() >= 3
+        # Filter by second session, then switch back to all sessions.
+        second_idx = page.session_filter.findData(second_store.session)
+        assert second_idx > 0
+        page.session_filter.setCurrentIndex(second_idx)
+        wait_for(lambda: not page._loading and page.entries.count() == 1 and page._detail_id == second_rec, "Session filter failed")
+        page.session_filter.setCurrentIndex(0)
+        wait_for(lambda: not page._loading and page.entries.count() == 50, "Session filter reset failed")
+        # Visible Молчание & Ошибки chips work directly.
+        chip_values = [value for _, value in page.status_chips]
+        assert "silent" in chip_values and "errors" in chip_values
+        silent_chip = next(btn for btn, val in page.status_chips if val == "silent")
+        silent_chip.click()
+        wait_for(lambda: not page._loading and page.entries.count() == 1 and page._detail_id == silent, "Silent chip failed")
         assert page.context_card.isHidden()
         assert page.answer.toPlainText() == "Бот решил промолчать."
+        assert page.reason.text() == 'Вопрос или просьба только к стримеру'
+        window.autonomous_page.push_event({'status': 'silent', 'action': 'silent', 'reason': 'streamer_request'})
+        assert page.reason.text() in window.autonomous_page.log.toPlainText()
+        assert window.autonomous_page.entries_list.count() == 1
+        all_chip = next(btn for btn, val in page.status_chips if val == "")
+        all_chip.click()
+        wait_for(lambda: not page._loading and page.entries.count() == 50, "All chip failed")
         select(page, preview)
+        assert "выбор 1, генерация 1, проверка 1" in page.diagnostics.text()
+        assert "селектор 310 мс" in page.diagnostics.text()
+        # Compact 800x480 layout collapses extra filters and leaves room for at least one full 90px row.
+        window.resize(800, 480)
+        app.processEvents()
+        assert page.filters_toggle.isVisible() and not page.extra_filters.isVisible()
+        assert page.entries.height() >= 90, page.entries.height()
+        window.resize(1400, 940)
+        app.processEvents()
+        assert not page.filters_toggle.isVisible() and page.extra_filters.isVisible()
         assert not page.context_card.isHidden()
         assert page.context.isHidden()
         assert page.instructions.isHidden()
@@ -102,7 +142,7 @@ def main():
         assert not page.older.isEnabled()
         wait_for(lambda: not page._loading and page.older.isEnabled(), "Paging did not become ready")
         page.older.click()
-        wait_for(lambda: not page._loading and len(page._cursors) == 2 and page.entries.count() == 3, "Older page missing")
+        wait_for(lambda: not page._loading and len(page._cursors) == 2 and page.entries.count() == 4, "Older page missing")
         assert not page.older.isEnabled()
         page.newer.click()
         wait_for(lambda: not page._loading and len(page._cursors) == 1 and page.entries.count() == 50, "Newer page missing")
@@ -114,6 +154,18 @@ def main():
         page.status.setCurrentIndex(4)
         wait_for(lambda: not page._loading and page.entries.count() == 1 and page._detail_id == silent, "Silent filter failed")
         assert page.context_card.isHidden()
+        failed = store.add("reward", "send_error", redemption_id="abc-123", question="Потерянный ответ")
+        page.kind.setCurrentIndex(0)
+        index = page.status.findData("refund_check")
+        assert index >= 0 and page._status_actions[index].text() == "Проверить возврат"
+        assert len(page.status_chips) == 6
+        page._status_actions[index].trigger()
+        wait_for(lambda: not page._loading and page.entries.count() == 1 and page._detail_id == failed,
+                 "Refund filter did not show the failed reward")
+        assert "Награда: abc-123" in page.meta.text()
+        assert "возврат баллов" in page.meta.text()
+        assert "Доставка в Twitch не подтверждена" in page.meta.text()
+        assert "Автоматический повтор не выполняется" in page.meta.text()
         assert not (root / ".env").exists()
         assert not (root / ".twitch_token.json").exists()
         window.close()

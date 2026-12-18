@@ -4,6 +4,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 
 from PySide6.QtCore import QTimer, Qt, Signal, QEvent
+from shiboken6 import isValid
 from PySide6.QtWidgets import QComboBox, QPushButton, QVBoxLayout, QWidget, QCompleter, QHBoxLayout, QLineEdit
 
 from configuration import AI_FALLBACK_MODELS, normalize
@@ -41,7 +42,9 @@ class ModelCatalogControl(QWidget):
         self.combo.completer().setFilterMode(Qt.MatchContains)
         self.combo.completer().setCaseSensitivity(Qt.CaseInsensitive)
         self.combo.completer().setCompletionMode(QCompleter.PopupCompletion)
-        self.combo.addItems(AI_FALLBACK_MODELS)
+        self._models = tuple(Model(model) for model in AI_FALLBACK_MODELS)
+        for model in self._models:
+            self.combo.addItem(model.id, model.id)
         self.combo.setCurrentText(selected)
         self.combo.setToolTip("Раскройте список стрелкой справа или введите точный ID модели")
         layout.addWidget(self.combo)
@@ -60,7 +63,6 @@ class ModelCatalogControl(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(60)
         self._timer.timeout.connect(self._poll)
-        self._timer.start()
 
     def _button_state(self):
         self.refresh_button.setEnabled(self._editable and not self._busy and not self._closed)
@@ -68,6 +70,7 @@ class ModelCatalogControl(QWidget):
         self.cancel_button.setVisible(self._busy)
 
     def cancel(self):
+        self._timer.stop()
         self._cancel.set()
         self._cancel = Event()
         self._events = Queue()
@@ -83,8 +86,11 @@ class ModelCatalogControl(QWidget):
     def _replace_models(self, models):
         # Loading a catalog must never select a new model or discard a typed ID.
         models = tuple(models)
+        if models == self._models:
+            return
         current = self.combo.currentText()
-        self.combo.blockSignals(True)
+        blocked = self.combo.blockSignals(True)
+        self.combo.setUpdatesEnabled(False)
         try:
             self.combo.clear()
             for model in models:
@@ -96,14 +102,18 @@ class ModelCatalogControl(QWidget):
                 self.combo.model().item(index).setEnabled(not denied)
             self.combo.setCurrentIndex(-1)
             self.combo.setEditText(current)
+            self._models = models
         finally:
-            self.combo.blockSignals(False)
-        self.models_changed.emit(tuple(models))
+            self.combo.blockSignals(blocked)
+            self.combo.setUpdatesEnabled(True)
+        self.models_changed.emit(models)
 
     def invalidate(self, *_):
         if self._closed:
             return
         # Keep the manual selection, but discard access flags from another key.
+        if self._busy:
+            self.cancel()
         self._replace_models(tuple(Model(model) for model in AI_FALLBACK_MODELS))
         self.status.setText("Параметры API изменились. Загрузите каталог по кнопке или введите ID вручную.")
 
@@ -119,6 +129,7 @@ class ModelCatalogControl(QWidget):
         self._button_state()
         self.status.setText("Загружаем модели для текущего API-ключа…")
         Thread(target=catalog_worker, args=(auth, self._events, self._cancel), daemon=True).start()
+        self._timer.start()
 
     def _poll(self):
         if self._closed:
@@ -128,6 +139,7 @@ class ModelCatalogControl(QWidget):
                 _, auth, models, error = self._events.get_nowait()
             except Empty:
                 return
+            self._timer.stop()
             self._busy = False
             self._button_state()
             try:
@@ -144,6 +156,7 @@ class ModelCatalogControl(QWidget):
 
     def shutdown(self):
         self._closed = True
+        self._busy = False
         self._cancel.set()
         self._timer.stop()
 
@@ -155,7 +168,12 @@ class CheckedModelCombo(NoWheelComboBox):
     def __init__(self):
         super().__init__()
         self._selected, self._syncing = [], False
+        self._popup_changing = False
+        self._popup_view = self.view()
+        self._popup_viewport = self._popup_view.viewport()
+        self._editor = None
         self.setEditable(True)
+        self._editor = self.lineEdit()
         self.setInsertPolicy(QComboBox.NoInsert)
         self.setCompleter(None)
         self.lineEdit().setReadOnly(True)
@@ -165,13 +183,14 @@ class CheckedModelCombo(NoWheelComboBox):
         self.setItemDelegate(ModelChoiceDelegate(self))
         self.model().itemChanged.connect(self._changed)
         self.currentIndexChanged.connect(self._caption)
-        for widget in (self.view(), self.view().viewport(), self.lineEdit()):
+        for widget in (self._popup_view, self._popup_viewport, self._editor):
             widget.installEventFilter(self)
 
     def replace_models(self, models, selected):
         self._selected = list(dict.fromkeys(selected))
         self._syncing = True
         self.blockSignals(True)
+        self.setUpdatesEnabled(False)
         try:
             self.clear()
             choices = {model.id: model for model in models}
@@ -190,6 +209,7 @@ class CheckedModelCombo(NoWheelComboBox):
         finally:
             self.blockSignals(False)
             self._syncing = False
+            self.setUpdatesEnabled(True)
         self._caption()
 
     def _changed(self, item):
@@ -221,22 +241,32 @@ class CheckedModelCombo(NoWheelComboBox):
             item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked)
 
     def eventFilter(self, watched, event):
-        if watched is self.lineEdit() and event.type() == QEvent.MouseButtonPress:
-            self.showPopup()
+        kind = QEvent.type(event)
+        if kind not in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.KeyPress):
+            return super().eventFilter(watched, event)
+        view = self._popup_view
+        if not isValid(view) or not isValid(watched):
+            return False
+        if watched is self._editor and kind == QEvent.MouseButtonPress:
+            if not self._popup_changing and not view.isVisible():
+                self.showPopup()
             return True
-        if watched is self.view().viewport() and event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-            self._pressed_row = self.view().indexAt(event.position().toPoint()).row()
-        if watched is self.view().viewport() and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            index = self.view().indexAt(event.position().toPoint())
-            if index.row() == self._pressed_row:
-                self._toggle(index)
-            self._pressed_row = None
-            return True
-        if watched in (self.view(), self.view().viewport()) and event.type() == QEvent.KeyPress:
-            if event.key() == Qt.Key_Space:
-                self._toggle(self.view().currentIndex())
+        if watched is self._popup_viewport and kind in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            if event.button() == Qt.LeftButton:
+                index = view.indexAt(event.position().toPoint())
+                if kind == QEvent.MouseButtonPress:
+                    self._pressed_row = index.row()
+                else:
+                    pressed, self._pressed_row = self._pressed_row, None
+                    if index.isValid() and index.row() == pressed:
+                        self._toggle(index)
+                    return True
+        if kind == QEvent.KeyPress and (watched is view or watched is self._popup_viewport):
+            key = event.key()
+            if key == Qt.Key_Space:
+                self._toggle(view.currentIndex())
                 return True
-            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape):
                 self.hidePopup()
                 return True
         return super().eventFilter(watched, event)
@@ -248,10 +278,26 @@ class CheckedModelCombo(NoWheelComboBox):
         else:
             super().keyPressEvent(event)
 
+    def showPopup(self):
+        if self._popup_changing:
+            return
+        self._popup_changing = True
+        try:
+            super().showPopup()
+        finally:
+            self._popup_changing = False
+
     def hidePopup(self):
-        super().hidePopup()
+        if self._popup_changing:
+            return
+        self._popup_changing = True
         self._pressed_row = None
-        self._caption()
+        try:
+            super().hidePopup()
+            if isValid(self) and isValid(self._editor):
+                self._caption()
+        finally:
+            self._popup_changing = False
 
 
 class FallbackModelControl(QWidget):

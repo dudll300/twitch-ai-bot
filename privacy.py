@@ -107,7 +107,7 @@ def application_json(payload):
         if isinstance(item, (list, tuple)):
             return [wire(value) for value in item]
         return item
-    result = json.dumps(wire(payload), ensure_ascii=False, allow_nan=False)
+    result = json.dumps(wire(payload), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     if len(result) > 400000:
         raise PrivacyAnalysisLimit()
     return application_content(result, parts)

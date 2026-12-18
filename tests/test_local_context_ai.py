@@ -314,6 +314,10 @@ class LocalContextAITests(unittest.TestCase):
         self.assertNotIn(self.card.meaning, str(calls[0]))
         self.assertIn(self.card.meaning, str(calls[1]))
         self.assertNotIn("creative_card_id", reply.reply)
+        instructions = " ".join(item["content"] for item in calls[1] if item["role"] == "system")
+        self.assertEqual(instructions.count("ровно двумя полями text и creative_card_id"), 1)
+        self.assertEqual(instructions.count('{"text":"","creative_card_id":null}'), 1)
+        self.assertEqual(instructions.count("предположение по тексту"), 1)
         self.assertFalse(self.manager.usage_path.exists())
 
     def test_generator_can_choose_no_card_or_silence_without_third_call(self):

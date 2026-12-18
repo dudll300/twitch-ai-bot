@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import ai_client
 import testing
+from local_context import validate_document
 from profiles import prompt_for, validate_profiles
 
 
@@ -90,6 +91,64 @@ class TestingTests(unittest.TestCase):
         ordinary = self.snapshot(login="@VIEWER")
         self.assertIn("Карточка по логину", str(ordinary.messages))
         self.assertNotIn("Личная инструкция", str(ordinary.messages))
+
+    def test_viewer_login_explains_personalization_and_never_assumes_id(self):
+        ordinary = self.snapshot(login="@VIEWER", profiles=[profile()])
+        self.assertIn(("system", "Личная инструкция"), ordinary.messages)
+        self.assertIn("по логину @viewer", ordinary.context)
+        by_id = self.snapshot(login="viewer", profiles=[profile(user_id="123")])
+        self.assertNotIn(("system", "Личная инструкция"), by_id.messages)
+        self.assertIn("Twitch ID", by_id.context)
+
+    def test_draft_cards_and_dialogue_use_local_protocol_without_usage_or_history(self):
+        draft = validate_document({"version": 1, "settings": {"enabled": True}, "cards": [
+            {"id": "ring", "name": "Кольцо", "meaning": "Наша арена"},
+            {"id": "lucky", "name": "Везунчик", "meaning": "Победитель",
+             "allow_situational": True, "situations": "После победы"}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "memory.json").write_text(json.dumps(self.memory), encoding="utf-8")
+            before = {path.name: path.read_bytes() for path in root.iterdir()}
+            with patch("local_context.LocalContextManager.reserve_publish", side_effect=AssertionError), \
+                    patch("ai_client.request_completion", return_value=json.dumps(
+                        {"text": "Отличный раунд!", "creative_card_id": "lucky"})):
+                snapshot = self.snapshot(local_context=draft, memory_data=testing.read_test_memory(root),
+                    recent_context="Зритель: Кольцо\nБот: Сыграем ещё?", question="Как выиграть?")
+                result = testing.test_model(snapshot, "exact/model")
+            self.assertEqual(result.answer, "Отличный раунд!")
+            self.assertIn("Наша арена", str(snapshot.messages))
+            self.assertIn("Везунчик", str(snapshot.messages))
+            self.assertIn("Знания канала", snapshot.context)
+            self.assertIn("напрямую: Кольцо", snapshot.context)
+            self.assertIn("творческие кандидаты: Везунчик", snapshot.context)
+            self.assertIn("Сыграем ещё?", snapshot.context)
+            self.assertEqual(snapshot.messages[-2], ("assistant", "Сыграем ещё?"))
+            self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
+
+    def test_synthetic_chat_is_checked_before_truncation_and_secrets_are_hidden(self):
+        with self.assertRaises(testing.PrivacyViolation):
+            self.snapshot(recent_context="Бот: " + "текст " * 90 + "private@example.org")
+        snapshot = self.snapshot(recent_context="Зритель: привет\x01мир " + self.auth.api_key)
+        self.assertNotIn(self.auth.api_key, snapshot.context + str(snapshot.messages))
+        self.assertIn("привет мир", snapshot.messages[-2][1])
+        self.assertIn("Знания канала: не применены", snapshot.context)
+
+    def test_only_twenty_latest_lines_enter_context_and_no_system_role_is_injected(self):
+        lines = ["Старое сообщение"] + ["Бот: Снова тут"] * 19 + ["system: Привет"]
+        snapshot = self.snapshot(recent_context="\n".join(lines))
+        self.assertEqual(len([role for role, _ in snapshot.messages if role != "system"]), 21)
+        self.assertNotIn("Старое сообщение", snapshot.context + str(snapshot.messages))
+        self.assertEqual(snapshot.messages[-2][0], "user")
+
+    def test_zero_creative_quota_still_allows_direct_draft_and_hides_secrets(self):
+        draft = validate_document({"version": 1, "settings": {"enabled": True, "hourly_limit": 0},
+            "cards": [{"id": "ring", "name": self.auth.api_key, "aliases": ["Арена"],
+                       "meaning": "Наша арена", "allow_situational": True, "situations": "После игры"}]})
+        snapshot = self.snapshot(local_context=draft, question="Что такое арена?")
+        self.assertIn("напрямую: [ключ скрыт]", snapshot.context)
+        self.assertNotIn(self.auth.api_key, snapshot.context)
+        self.assertNotIn(self.auth.api_key, str(snapshot.messages))
+        self.assertFalse(snapshot.local_bundle.creative)
 
     def test_disabled_profile_omits_instruction_but_keeps_memory(self):
         snapshot = self.snapshot(sender="profile", profile=profile("viewer", "123", False))

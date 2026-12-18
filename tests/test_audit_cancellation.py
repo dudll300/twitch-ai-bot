@@ -58,6 +58,8 @@ class RewardCancellationTests(unittest.IsolatedAsyncioTestCase):
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
                         instance.autonomous.close()
+                        # Cancelling the worker does not stop in-flight to_thread calls.
+                        await asyncio.get_running_loop().shutdown_default_executor()
 
                 self.assertEqual(models, [CFG["AI_MODEL"]])
                 writer.write.assert_not_called()

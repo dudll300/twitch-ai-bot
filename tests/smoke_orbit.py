@@ -94,6 +94,19 @@ def main():
             QTest.keyClick(combo.view(), Qt.Key_Return)
             assert combo.currentIndex() == 1
             combo.setCurrentIndex(0)
+            # Also exercise a visible non-hidden combo popup on the same page.
+            window._navigate(gui.PAGE_AUTONOMOUS)
+            app.processEvents()
+            visible_combo = window.autonomous_page.mode
+            assert visible_combo.isVisible() and isinstance(visible_combo.itemDelegate(), ComboItemDelegate)
+            visible_combo.showPopup()
+            app.processEvents()
+            QTest.keyClick(visible_combo.view(), Qt.Key_Down)
+            QTest.keyClick(visible_combo.view(), Qt.Key_Return)
+            assert visible_combo.currentIndex() == 1
+            visible_combo.setCurrentIndex(0)
+            window._navigate(gui.PAGE_TESTING)
+            app.processEvents()
             window.animations_control.setChecked(False)
             for theme in ("dark", "light"):
                 window.theme_control.setCurrentIndex(window.theme_control.findData(theme))

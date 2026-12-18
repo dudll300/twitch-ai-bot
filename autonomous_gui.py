@@ -2,16 +2,21 @@
 
 from dataclasses import asdict
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QAbstractSpinBox, QFrame, QGridLayout, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QAbstractSpinBox, QFrame, QGridLayout, QHBoxLayout, QLineEdit,
+                               QListWidgetItem, QPushButton, QVBoxLayout, QWidget)
 
 from autonomous import AutoSettings, MINIMUM_VALUES, load_settings, save_settings, validate_settings
+from safety import REASON_NAMES
 from participation import PARTICIPATION
-from ui_widgets import NoWheelComboBox, ScrollPlainTextEdit, ToggleSwitch, card, field, label, scroll_page, Disclosure
+from studio_rows import OrbitRowDelegate
+from ui_widgets import (NoWheelComboBox, ScrollListWidget, ScrollPlainTextEdit, ToggleSwitch,
+                        card, field, label, scroll_page, Disclosure)
 
 
 PARAMETERS = (
     ("pause_seconds", "Пауза между репликами", " с"),
-    ("hourly_limit", "Максимум за час", ""),
+    ("hourly_limit", "Максимум реплик за час", ""),
+    ("request_hourly_limit", "AI-запросов за час", ""),
     ("context_count", "Сообщений в контексте", ""),
     ("freshness_seconds", "Срок свежести контекста", " с"),
     ("check_min_seconds", "Пауза между AI-проверками · от", " с"),
@@ -23,8 +28,9 @@ PARAMETERS = (
     ("settle_seconds", "Ожидание паузы в разговоре", " с"),
     ("max_wait_seconds", "Максимальное ожидание фрагмента", " с"),
     ("reply_ttl_seconds", "Срок актуальности ответа", " с"),
-    ("request_hourly_limit", "Максимум AI-запросов за час", ""),
 )
+PRIMARY_KEYS = ("pause_seconds", "hourly_limit", "request_hourly_limit")
+MAX_JOURNAL_ITEMS = 200
 
 
 from ui_widgets import StudioButton as QPushButton
@@ -53,7 +59,7 @@ class AutonomousPage(QWidget):
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(20)
-        main, main_layout = card("Самостоятельные реплики")
+        main, main_layout = card("Участие в чате")
         controls = QHBoxLayout()
         self.enabled = ToggleSwitch("Включить режим")
         self.enabled.setAccessibleName("Самостоятельные реплики включены")
@@ -73,13 +79,28 @@ class AutonomousPage(QWidget):
         for value, (caption, _) in PARTICIPATION.items():
             self.participation.addItem(caption, value)
         self.participation.setCurrentIndex(self.participation.findData(self.saved.participation))
-        main_layout.addWidget(field("Характер участия", self.participation,
-            "Осторожный — явные поводы; собеседник — поддержка разговора; активный — больше инициативы по свежей теме. Стиль ответов задаёт общий промпт."))
-        main_layout.addWidget(label(
-            "Предпросмотр показывает решения только здесь. Публикация отправляет реплики в Twitch. "
-            "При выключении чат не собирается, контекст очищается, подготовленные реплики отменяются.", "muted", True))
+        main_layout.setSpacing(10)
+        main_layout.addWidget(field("Характер участия", self.participation))
         self.state = label("", "caption", True)
         main_layout.addWidget(self.state)
+        info_panel = QWidget()
+        info_layout = QVBoxLayout(info_panel)
+        info_layout.setContentsMargins(0, 0, 0, 0)
+        info_layout.setSpacing(8)
+        info_layout.addWidget(label(
+            "Осторожный — явные поводы; собеседник — поддержка разговора; активный — больше инициативы. "
+            "Награды всегда в приоритете.",
+            "muted", True))
+        info_layout.addWidget(label(
+            "Предпросмотр показывает решения только здесь. Публикация отправляет реплики в Twitch. "
+            "При выключении чат не собирается, контекст очищается, подготовленные реплики отменяются.",
+            "muted", True))
+        info_layout.addWidget(label(
+            "Предпросмотр учитывает те же паузы и лимиты. Выбор разговора — один запрос, написание ответа — ещё один. "
+            "Оба входят в лимит AI-запросов и срок актуальности; молчание тоже может расходовать баланс.",
+            "muted", True))
+        self.info_disclosure = Disclosure("Как работает участие и расход API", info_panel)
+        main_layout.addWidget(self.info_disclosure)
         layout.addWidget(main)
         self.error = label(error, "error", True)
         self.error.setVisible(bool(error))
@@ -112,21 +133,23 @@ class AutonomousPage(QWidget):
             "Шутка необязательна; качество и уместность оценивайте в предпросмотре.",
             "muted", True))
 
-        options, options_layout = card("Частота и контекст", "Новые сообщения собираются в короткий фрагмент. AI выбирает один разговор и адресата; проверки не выполняются на каждую строку.")
+        options, options_layout = card("Частота и модель селектора")
         grid = QGridLayout()
-        grid.setHorizontalSpacing(24)
-        grid.setVerticalSpacing(16)
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(12)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         self.inputs = {}
         self.advanced_panel = QWidget()
         advanced_grid = QGridLayout(self.advanced_panel)
         advanced_grid.setContentsMargins(0, 0, 0, 0)
-        advanced_grid.setHorizontalSpacing(24)
-        advanced_grid.setVerticalSpacing(16)
+        advanced_grid.setHorizontalSpacing(18)
+        advanced_grid.setVerticalSpacing(14)
         advanced_grid.setColumnStretch(0, 1)
         advanced_grid.setColumnStretch(1, 1)
-        for index, (key, title, suffix) in enumerate(PARAMETERS):
+        primary_index = 0
+        advanced_index = 0
+        for key, title, suffix in PARAMETERS:
             spin = NumberInput()
             spin.setButtonSymbols(QAbstractSpinBox.PlusMinus)
             spin.setRange(MINIMUM_VALUES[key], 2147483647)  # QSpinBox's native integer capacity.
@@ -134,21 +157,32 @@ class AutonomousPage(QWidget):
             spin.setSuffix(suffix)
             spin.setKeyboardTracking(False)
             self.inputs[key] = spin
-            target, position = (grid, index) if index < 2 else (advanced_grid, index - 2)
-            target.addWidget(field(title, spin), position // 2, position % 2)
+            if key in PRIMARY_KEYS:
+                grid.addWidget(field(title, spin), primary_index // 2, primary_index % 2)
+                primary_index += 1
+            else:
+                advanced_grid.addWidget(field(title, spin), advanced_index // 2, advanced_index % 2)
+                advanced_index += 1
             spin.valueChanged.connect(self._edited)
+        self.selector_model = QLineEdit(self.saved.selector_model)
+        self.selector_model.setPlaceholderText("Как основная модель")
+        self.selector_model.setAccessibleName("Модель выбора ситуации (селектор)")
+        self.selector_model.setToolTip(
+            "Необязательно. Более лёгкая модель только для 1-го этапа (выбор ветки или молчание); "
+            "саму реплику всегда пишет основная модель.")
+        self.selector_model.textChanged.connect(self._edited)
+        grid.addWidget(field("Модель селектора", self.selector_model), 1, 1)
+        self.allow_unaddressed = ToggleSwitch("Разрешать реплики в общий чат без @ника")
+        self.allow_unaddressed.setAccessibleName("Разрешать реплики в общий чат без @ника")
+        self.allow_unaddressed.setChecked(self.saved.allow_unaddressed)
+        self.allow_unaddressed.toggled.connect(self._edited)
+        grid.addWidget(self.allow_unaddressed, 2, 0, 1, 2)
         options_layout.addLayout(grid)
         self.advanced_disclosure = Disclosure("Расширенные настройки", self.advanced_panel)
         self.advanced_button = self.advanced_disclosure.button
         self.advanced_button.setAccessibleName("Показать расширенные настройки")
         self.advanced_button.toggled.connect(self._toggle_advanced)
         options_layout.addWidget(self.advanced_disclosure)
-        options_layout.addWidget(label(
-            "Максимум за час задаётся вами. Предпросмотр учитывает те же паузы и лимиты. "
-            "Вопросы по награде всегда имеют приоритет. AI расходует баланс API: выбор разговора — один запрос, "
-            "написание ответа — ещё один. Оба входят в лимит AI-запросов и общий срок актуальности; "
-            "молчание тоже может расходовать баланс.",
-            "muted", True))
         actions = QHBoxLayout()
         self.hint = label("Инструкции и параметры сохранены", "muted", True)
         actions.addWidget(self.hint, 1)
@@ -160,21 +194,38 @@ class AutonomousPage(QWidget):
         actions.addWidget(self.apply_button)
         options_layout.addLayout(actions)
         layout.addWidget(options)
-        journal, journal_layout = card("Решения и реплики", "Текущий запуск. Сообщения зрителей в журнал не записываются.")
-        self.log = ScrollPlainTextEdit()
+        journal, journal_layout = card("Решения и реплики", "Текущий запуск. Сообщения зрителей не записываются.")
+        journal_layout.setContentsMargins(0, 0, 0, 0)
+        journal_layout.setSpacing(0)
+        self.empty_journal = QWidget()
+        empty_box = QVBoxLayout(self.empty_journal)
+        empty_box.setContentsMargins(24, 28, 24, 28)
+        empty_box.addWidget(label(
+            "После запуска бота здесь появятся решения: промолчать, ответить, отреагировать, пошутить или задать вопрос.",
+            "muted", True))
+        journal_layout.addWidget(self.empty_journal)
+        self.entries_list = ScrollListWidget()
+        self.entries_list.setProperty("presentation", "rows")
+        self.entries_list.setItemDelegate(OrbitRowDelegate(self.entries_list, "record"))
+        self.entries_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.entries_list.setSelectionMode(ScrollListWidget.NoSelection)
+        self.entries_list.setMinimumHeight(260)
+        self.entries_list.setMaximumHeight(420)
+        self.entries_list.setAccessibleName("Лента решений самостоятельных реплик")
+        self.entries_list.hide()
+        journal_layout.addWidget(self.entries_list, 1)
+        self.log = ScrollPlainTextEdit(self)
         self.log.setReadOnly(True)
-        self.log.setMinimumHeight(240)
         self.log.document().setMaximumBlockCount(1000)
-        self.log.setPlaceholderText("После запуска бота здесь появятся решения: промолчать, ответить, отреагировать, пошутить или задать вопрос.")
         self.log.setAccessibleName("Журнал самостоятельных реплик")
-        journal_layout.addWidget(self.log)
+        self.log.hide()
         layout.removeWidget(main)
         layout.removeWidget(options)
         left, right = QWidget(), QWidget()
         left_box, right_box = QVBoxLayout(left), QVBoxLayout(right)
         for box in (left_box, right_box):
             box.setContentsMargins(0, 0, 0, 0)
-            box.setSpacing(20)
+            box.setSpacing(16)
         left_box.addWidget(main)
         left_box.addWidget(options)
         left_box.addStretch()
@@ -195,22 +246,25 @@ class AutonomousPage(QWidget):
             self._update_hint()
 
     def _update_hint(self):
-        changed = self.autonomous_prompt.toPlainText() != self.saved.autonomous_prompt or any(
-            widget.value() != getattr(self.saved, key) for key, widget in self.inputs.items())
+        changed = self.dirty
         self.hint.setText("Текст или параметры изменены — нажмите «Сохранить и применить»" if changed else
                           "Инструкции и параметры сохранены")
         self.changed.emit()
 
     @property
     def dirty(self):
-        return self.autonomous_prompt.toPlainText() != self.saved.autonomous_prompt or any(
-            widget.value() != getattr(self.saved, key) for key, widget in self.inputs.items())
+        return (self.autonomous_prompt.toPlainText() != self.saved.autonomous_prompt
+                or self.allow_unaddressed.isChecked() != self.saved.allow_unaddressed
+                or self.selector_model.text().strip() != self.saved.selector_model
+                or any(widget.value() != getattr(self.saved, key) for key, widget in self.inputs.items()))
 
     def revert(self):
         self._loading = True
         try:
             for key, widget in self.inputs.items():
                 widget.setValue(getattr(self.saved, key))
+            self.allow_unaddressed.setChecked(self.saved.allow_unaddressed)
+            self.selector_model.setText(self.saved.selector_model)
             self.autonomous_prompt.setPlainText(self.saved.autonomous_prompt)
         finally:
             self._loading = False
@@ -235,6 +289,25 @@ class AutonomousPage(QWidget):
         values.update(enabled=self.enabled.isChecked(), mode=self.mode.currentData(), participation=self.participation.currentData())
         self._save(validate_settings(values))
 
+    def set_live_mode(self, choice):
+        if self._loading or choice not in ("off", "preview", "publish"):
+            return False
+        values = asdict(self.saved)
+        if choice == "off":
+            values["enabled"] = False
+        else:
+            values["enabled"] = True
+            values["mode"] = choice
+        ok = self._save(validate_settings(values))
+        if ok:
+            self._loading = True
+            try:
+                self.enabled.setChecked(self.saved.enabled)
+                self.mode.setCurrentIndex(0 if self.saved.mode == "preview" else 1)
+            finally:
+                self._loading = False
+        return ok
+
     def _save(self, settings):
         try:
             save_settings(self.path, settings)
@@ -254,12 +327,17 @@ class AutonomousPage(QWidget):
         self._update_hint()
         return True
 
-    def apply(self):
+    def draft(self):
         values = {key: widget.value() for key, widget in self.inputs.items()}
         values.update(enabled=self.enabled.isChecked(), mode=self.mode.currentData(), participation=self.participation.currentData(),
-                      autonomous_prompt=self.autonomous_prompt.toPlainText())
+                      autonomous_prompt=self.autonomous_prompt.toPlainText(),
+                      allow_unaddressed=self.allow_unaddressed.isChecked(),
+                      selector_model=self.selector_model.text())
+        return values
+
+    def apply(self):
         try:
-            settings = validate_settings(values)
+            settings = validate_settings(self.draft())
         except ValueError as exc:
             self.advanced_button.setChecked(True)
             self.error.setText(str(exc))
@@ -278,6 +356,8 @@ class AutonomousPage(QWidget):
             self.participation.setCurrentIndex(self.participation.findData(defaults.participation))
             for key, widget in self.inputs.items():
                 widget.setValue(getattr(defaults, key))
+            self.allow_unaddressed.setChecked(defaults.allow_unaddressed)
+            self.selector_model.setText(defaults.selector_model)
             self.autonomous_prompt.setPlainText(defaults.autonomous_prompt)
         finally:
             self._loading = False
@@ -289,6 +369,12 @@ class AutonomousPage(QWidget):
         self.state.setText("Включение, режим и характер участия действуют сразу." if running else
                            "Инструкции и частота сохраняются отдельно. Режим сейчас выключен." if not self.saved.enabled else "Режим сохранён для следующего запуска.")
 
+    def clear_events(self):
+        self.log.clear()
+        self.entries_list.clear()
+        self.entries_list.hide()
+        self.empty_journal.show()
+
     def push_event(self, event):
         statuses = {"settings": "Настройки", "pending": "Проверка AI", "silent": "Промолчать",
                     "preview": "Предпросмотр", "published": "Отправлено в чат",
@@ -296,13 +382,42 @@ class AutonomousPage(QWidget):
         actions = {"answer": "ответ", "reaction": "реакция", "joke": "шутка", "question": "вопрос", "silent": "молчание"}
         status = statuses.get(event.get("status"), "Событие")
         action = actions.get(event.get("action"), "")
-        reasons = {"no_reason": "Нет уместного повода.", "offtopic": "Постороннее задание или тема.",
+        reasons = {**REASON_NAMES,
+                   "no_reason": "Нет уместного повода.", "offtopic": "Постороннее задание или тема.",
+                   "streamer_request": REASON_NAMES["selector_streamer_request"] + ".",
                    "already_answered": "Вопрос уже закрыт.", "insufficient_context": "Недостаточно контекста."}
         reason = event.get("reason", "")
         body = event.get("text") or reasons.get(reason, reason) or "Без реплики."
-        heading = f"[{event.get('time', '')}] {status}" + (f" · {action}" if action else "")
+        raw_time = event.get("time", "")
+        heading = f"[{raw_time}] {status}" + (f" · {action}" if action else "")
         if event.get("target"):
             heading += " · @" + event["target"]
         if event.get("basis"):
             heading += " · сообщения " + ", ".join(str(value) for value in event["basis"])
         self.log.appendPlainText(heading + "\n" + str(body) + "\n")
+        bar = self.entries_list.verticalScrollBar()
+        stick_bottom = self.entries_list.count() == 0 or bar.value() >= bar.maximum() - 12
+        clean_body = " ".join(str(body).split())
+        subtitle_parts = [status]
+        if action:
+            subtitle_parts.append(action)
+        if event.get("target"):
+            subtitle_parts.append("@" + event["target"])
+        detail_line = ""
+        if event.get("basis"):
+            detail_line = "сообщения " + ", ".join(str(value) for value in event["basis"])
+        item = QListWidgetItem(heading + "\n" + clean_body)
+        item.setData(Qt.UserRole + 1, dict(
+            time=raw_time[:5],
+            title=clean_body,
+            subtitle=" · ".join(subtitle_parts),
+            date=detail_line,
+        ))
+        self.entries_list.addItem(item)
+        while self.entries_list.count() > MAX_JOURNAL_ITEMS:
+            self.entries_list.takeItem(0)
+        if self.empty_journal.isVisible():
+            self.empty_journal.hide()
+            self.entries_list.show()
+        if stick_bottom:
+            self.entries_list.scrollToBottom()

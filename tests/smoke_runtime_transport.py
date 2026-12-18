@@ -42,7 +42,9 @@ def main():
                 launches.append(session)
                 real_start(sys.executable, ["-u", str(fixture), str(window._log_path), session, "interactive"])
             with patch.object(window.process, "start", side_effect=start_fixture):
+                assert window.log.toPlainText() == ""
                 window._start()
+                assert window.log.toPlainText() == f"Запускаю {gui.app_title()}…"
                 wait_for(lambda: window.auth_hint._code == "ABC-123", "Auth did not arrive over the pipe")
                 wait_for(lambda: "WRONG" in window.log.toPlainText(), "Fixture console logs did not arrive")
                 assert not hasattr(window, "_log_timer"), "Periodic disk polling remains"

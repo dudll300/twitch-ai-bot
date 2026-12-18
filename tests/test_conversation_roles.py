@@ -51,6 +51,37 @@ class SourceRoleTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.hint(text).kind, "bot")
 
+    def test_bot_name_after_you_before_dash_is_a_direct_recipient(self):
+        self.cfg['AI_PROMPT'] = 'Ты Чунда — виртуальная собеседница чата.'
+        self.assertEqual(self.hint('Чунда, как дела?').kind, 'bot')
+        self.assertEqual(self.hint('Вы видели Чунду в чате?').kind, 'unknown')
+
+    def test_declared_name_preserves_other_recipient_rules(self):
+        self.cfg["AI_PROMPT"] = "Ты Чунда — виртуальная собеседница чата."
+        for text, expected in (("@helper как дела?", ("bot", "helper", "")),
+                               ("@other как дела?", ("viewer", "other", "456")),
+                               ("Софа, как дела?", ("owner", "host", "42"))):
+            with self.subTest(text=text):
+                role = self.hint(text)
+                self.assertEqual((role.kind, role.login, role.user_id), expected)
+        role = self.hint("Почему?", reply_parent_login="host", reply_parent_user_id="999")
+        self.assertEqual((role.kind, role.user_id), ("viewer", "999"))
+        self.assertEqual(self.hint("Вы видели Чунду в чате?").kind, "unknown")
+
+    def test_declarations_are_explicit_single_names_at_start_of_line(self):
+        for prompt in ("Ты Чунда — собеседница", "Стиль.\nТы Чунда – собеседница",
+                       "Ты Чунда - собеседница", "Ты — Чунда, собеседница",
+                       "Тебя зовут Чунда."):
+            with self.subTest(prompt=prompt):
+                self.cfg["AI_PROMPT"] = prompt
+                self.assertEqual(self.hint("Чунда, привет!").kind, "bot")
+        for prompt, text in (("Ты виртуальная собеседница — помогай чату", "Виртуальная, привет!"),
+                             ("Стиль: Ты Чунда — собеседница", "Чунда, привет!"),
+                             ("Ты Чунда добрая — собеседница", "Чунда, привет!")):
+            with self.subTest(prompt=prompt):
+                self.cfg["AI_PROMPT"] = prompt
+                self.assertEqual(self.hint(text).kind, "unknown")
+
     def test_other_viewer_and_known_nickname_are_people(self):
         for text in ("@other как дела?", "Памперс, к тебе дело!"):
             role = self.hint(text)
@@ -109,6 +140,9 @@ class SourceRoleTests(unittest.TestCase):
         rows = [message(1, "А чо с вами можно?", message_id="root"),
                 message(2, "@viewer они фуллстак", author="other", user_id="456", reply_parent_id="root")]
         plan = Plan("reply", (1, 2), (1, 2), "viewer", "answer", "Дать разрешение")
+        result, api, _, _ = self.generate(rows, plan)
+        self.assertEqual((result.action, result.reason, api.call_count), ('silent', 'already_answered', 1))
+        rows[1]['text'] = '@viewer не уверен, они фуллстак'
         result, api, data, _ = self.generate(rows, plan, text="Можно, конечно, заходи!")
         self.assertEqual(result.action, "silent")
         roles = data["participation_plan"]["source_roles"]
@@ -148,6 +182,16 @@ class SourceRoleTests(unittest.TestCase):
         _, api, data, _ = self.generate(rows, plan)
         self.assertEqual(data["selected_conversation"][1]["text"], "Лайф стил нормик")
         self.assertIn("Игровые термины понимай в контексте игры", str(api.call_args_list[0]))
+
+    def test_both_stages_protect_quoted_names_and_third_party_roles(self):
+        _, api, _, _ = self.generate([message(1, "@other как тебе вува?")])
+        selector, generator = (" ".join(item["content"] for item in call.args[2] if item["role"] == "system")
+                               for call in api.call_args_list)
+        for rules in (selector, generator):
+            self.assertIn("исходное написание", rules)
+            self.assertIn("третьем лице", rules)
+        self.assertIn("одна короткая живая мысль", generator)
+        self.assertIn("не давай непрошеных советов", generator)
 
     def test_scene_links_require_concrete_relation_and_one_connected_thought(self):
         rows = [message(1, "Танки впитывают урон"), message(2, "Я проиграл пять матчей")]

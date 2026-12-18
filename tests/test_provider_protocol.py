@@ -4,6 +4,7 @@ import io
 import json
 import unittest
 from unittest.mock import Mock, patch
+import urllib.error
 
 import ai_client as ai
 import bot
@@ -19,6 +20,28 @@ def response(content="Готово", finish="stop", **message):
 
 
 class ProviderProtocolTests(unittest.TestCase):
+    def test_timing_and_timeout_diagnostics_distinguish_ttl_from_configured_timeout(self):
+        for stage, remaining, configured, error, expected in (
+                ("selector", 5, 20, TimeoutError("PRIVATE"), "timeout_ttl_budget"),
+                ("generator", 10, 20, TimeoutError("PRIVATE"), "timeout_upstream"),
+                ("review", 20, 8, urllib.error.URLError(TimeoutError("PRIVATE")), "timeout_upstream"),
+                ("review", 3, 8, urllib.error.URLError(TimeoutError("PRIVATE")), "timeout_ttl_budget"),
+                ("selector", 3, 20, urllib.error.HTTPError(CFG["AI_CHAT_URL"], 408, "PRIVATE", {}, io.BytesIO()),
+                 "timeout_http")):
+            trace = ai.RequestTrace()
+            with self.subTest(stage=stage, remaining=remaining), patch("urllib.request.urlopen", side_effect=error), \
+                    patch("time.perf_counter_ns", side_effect=(1_000_000_000, 1_042_000_000)):
+                with self.assertRaises(ai.TimeoutAIError):
+                    ai.request_completion(CFG, "primary", [], request_stage=stage, trace=trace,
+                                          before_request=lambda: remaining, timeout_seconds=configured)
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            self.assertEqual(trace.diagnostics, [expected])
+            self.assertEqual(trace.metadata[stage + "_ms"], 42)
+            self.assertEqual(trace.metadata["ttl_left_ms"], remaining * 1000)
+            self.assertEqual(trace.metadata["http_timeout_ms"], min(remaining, configured) * 1000)
+            self.assertNotIn("PRIVATE", repr(trace))
+
     def request(self, model, result=None, **kwargs):
         gate = Mock(return_value=3)
         trace = ai.RequestTrace()

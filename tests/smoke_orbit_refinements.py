@@ -12,7 +12,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout
 import gui
-from studio_artwork import PageTransition
+from studio_artwork import CaptionTransition
 from studio_controls import OrbitTabBar
 from studio_surfaces import GlowSurface
 from ui_widgets import Disclosure, SegmentedControl, card, label
@@ -38,7 +38,7 @@ def main():
     host.setStyleSheet("background: black")
     host.resize(200, 80)
     host.show()
-    transition = PageTransition(host, kind="caption")
+    transition = CaptionTransition(host)
     transition.setGeometry(host.rect())
     transition._old = QPixmap(host.size())
     transition._old.fill(Qt.red)
@@ -85,22 +85,26 @@ def main():
                     for mode in (1, 2, 1, 0):
                         QTest.mouseClick(selector.bar, Qt.LeftButton, pos=selector.bar.tabRect(mode).center())
                         assert window.behavior_mode.currentIndex() == mode
-                        wait_for(lambda: stack._page_transition.isVisible(), "Behavior transition was cancelled by layout")
+                        assert stack.currentWidget().isVisible() and stack.currentIndex() == min(1, mode)
+                        assert window.prompt_builder.improve_card.isVisible() == (mode == 2)
+                        assert not settled(selector.bar._motion)
+                        app.processEvents()
                         assert stack.geometry() == before, "Behavior viewport jumped"
-                        assert stack._page_transition._motion.duration() == 360
-                        wait_for(lambda: not stack._page_transition.isVisible(), "Behavior did not settle")
                         assert selector.bar.currentIndex() == mode
                     window._navigate(gui.PAGE_TESTING)
-                    wait_for(lambda: not window._transition.isVisible(), "Testing page did not settle")
+                    app.processEvents()
+                    assert window.testing_page.isVisible()
                     stack = window.testing_page.modes
                     selector = window.testing_page.findChild(SegmentedControl)
                     before = stack.geometry()
                     for mode in (1, 0):
                         QTest.mouseClick(selector.bar, Qt.LeftButton, pos=selector.bar.tabRect(mode).center())
                         assert window.testing_page.mode.currentIndex() == mode
-                        wait_for(lambda: stack._page_transition.isVisible(), "Testing transition was cancelled by footer")
+                        assert stack.currentWidget().isVisible() and stack.currentIndex() == mode
+                        assert window.testing_page.diagnostic.isVisible() == bool(mode)
+                        assert not settled(selector.bar._motion)
+                        app.processEvents()
                         assert stack.geometry() == before, "Testing viewport jumped"
-                        wait_for(lambda: not stack._page_transition.isVisible(), "Testing did not settle")
                     window.animations_control.setChecked(False)
             window._navigate(gui.PAGE_AUTONOMOUS)
             window.animations_control.setChecked(True)

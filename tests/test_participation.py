@@ -92,8 +92,34 @@ class ParticipationTests(unittest.TestCase):
         self.assertEqual(payload["new_message_ids"], [2])
         self.assertEqual(payload["bot_login"], "helper")
         self.assertEqual(payload["chat_context"][0]["role"], "owner")
-        self.assertEqual(payload["recent_bot_replies"][0]["question"], "Как победить босса?")
-        self.assertNotIn("Как победить босса?", str(generator[:-1]))
+        self.assertEqual(payload["recent_bot_replies"][0]["question"], "")
+        self.assertIn("Уже ответил на вопрос", str(generator))
+        self.assertNotIn("Как победить босса?", str(requests))
+
+    def test_history_needs_two_independent_terms_from_the_public_reply(self):
+        self.assertEqual(len(part.words("яблоня яблоня")), 1)
+        self.rows = [row(1, text="Зацвела яблоня около дома"), row(2, "other", "Белые цветочки")]
+        replies = [dict(time=10, target="someone", source="reward", text=text, question="яблоня около дома PRIVATE")
+                   for text in ("Всем привет", "Одна яблоня", "Белые цветочки появились")]
+        _, requests = self.request(recent_replies=replies)
+        self.assertNotIn("PRIVATE", str(requests))
+        matching = json.loads(requests[1][-1]["content"])["recent_bot_replies"]
+        self.assertEqual([item["text"] for item in matching], ["Белые цветочки появились"])
+
+    def test_unaddressed_response_keeps_boundaries_but_no_personal_styles_or_jokes(self):
+        profiles = [dict(login="other", user_id="999", prompt="PRIVATE_STYLE", aliases=[], enabled=True)]
+        memory = dict(streamer=dict(facts=["CHANNEL_FACT"], jokes=[], avoid=[]), viewers=[
+            dict(login=login, user_id=user_id, facts=[], jokes=[f"JOKE_{login}"], avoid=[f"AVOID_{login}"])
+            for login, user_id in (("viewer", "123"), ("other", "999"))])
+        for direct in (True, False):
+            with self.subTest(direct=direct):
+                decision = self.decision if direct else replace(self.decision, target="")
+                _, calls = self.request(decision, profiles=profiles, memory_data=memory)
+                generator = str(calls[1])
+                for value in ("AVOID_viewer", "AVOID_other", "CHANNEL_FACT", "Характер бота"):
+                    self.assertIn(value, generator)
+                for value in ("PRIVATE_STYLE", "JOKE_viewer", "JOKE_other"):
+                    self.assertEqual(value in generator, direct)
 
     def test_channel_notes_are_sent_without_any_viewer_profiles(self):
         memory = {"streamer": {"facts": ["Стрим посвящён настольным играм"], "jokes": []}, "viewers": []}

@@ -12,6 +12,7 @@ from functools import wraps
 import json
 import hashlib
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -22,13 +23,17 @@ import urllib.request
 import uuid
 
 from ai_client import RequestTrace, clean_text, redact_secret
-from privacy import FragmentGuard, PrivacyAnalysisLimit, PrivacyCheckError, PrivacyViolation, unsafe_question
+from privacy import FragmentGuard, PrivacyAnalysisLimit, PrivacyCheckError, PrivacyViolation, contains_private_data, unsafe_question
 from irc import moderation_event, parse_irc
+from reply_rules import CHAT_MAX_CHARS
 from safety_settings import PolicyStore, policy_scope, run_with_policy, current_policy
 from safety import SafetyBlocked, SafetyReview, review_candidate, validate_publication, publication_guard
 from local_context import LocalBundle, LocalResultError
-from participation import (DEFAULT_AUTONOMOUS_PROMPT, Decision, PARTICIPATION, ParticipationError, RequestCancelled, check_basis, parse_decision,
-                           repeats, request_decision, still_relevant)
+from autonomous_context import capture_autonomous_context
+from participation import (DEFAULT_AUTONOMOUS_PROMPT, LEGACY_AUTONOMOUS_PROMPTS, Decision, PARTICIPATION,
+                           ParticipationError, RequestCancelled, check_basis, parse_decision, repeats,
+                           request_decision, still_relevant)
+from participation_gate import GREETING_INTERVAL_SECONDS
 
 
 def state_locked(method):
@@ -59,6 +64,8 @@ class AutoSettings:
     max_wait_seconds: int = 12
     reply_ttl_seconds: int = 30
     request_hourly_limit: int = 40
+    allow_unaddressed: bool = True
+    selector_model: str = ""
 
 
 MINIMUM_VALUES = {
@@ -79,6 +86,17 @@ def validate_settings(raw: dict) -> AutoSettings:
     values.update({key: value for key, value in raw.items() if key in values})
     if type(values["enabled"]) is not bool or values["mode"] not in ("preview", "publish"):
         raise ValueError("Некорректный режим самостоятельных реплик.")
+    if type(values["allow_unaddressed"]) is not bool:
+        raise ValueError("Настройка общих реплик без @ника должна быть переключателем.")
+    selector_model = values["selector_model"]
+    if (not isinstance(selector_model, str) or len(selector_model.strip()) > 200
+            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in selector_model)
+            or any(char.isspace() for char in selector_model.strip())):
+        raise ValueError("Модель выбора ситуации: нужен корректный ID модели до 200 символов без пробелов.")
+    selector_model = selector_model.strip()
+    if selector_model and contains_private_data(selector_model):
+        raise ValueError("В ID модели выбора ситуации не должно быть защищённых данных.")
+    values["selector_model"] = selector_model
     if not isinstance(values["participation"], str) or values["participation"] not in PARTICIPATION:
         raise ValueError("Некорректный характер участия в разговоре.")
     prompt = values["autonomous_prompt"]
@@ -106,15 +124,26 @@ def load_settings(path: Path) -> tuple[AutoSettings, str]:
     if not isinstance(raw, dict) or raw.get("version") != 1:
         raise ValueError("autonomous.json: неизвестный формат настроек.")
     settings = validate_settings(raw.get("settings"))
+    if settings.autonomous_prompt in LEGACY_AUTONOMOUS_PROMPTS:
+        settings = replace(settings, autonomous_prompt=DEFAULT_AUTONOMOUS_PROMPT)
     # Include the actual values so hand-edited files invalidate pending decisions too.
     return settings, str(raw.get("revision", "")) + json.dumps(asdict(settings), sort_keys=True)
 
 
 def write_json(path: Path, data: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def save_settings(path: Path, settings: AutoSettings):
@@ -169,12 +198,13 @@ class ChatBuffer:
             self.fragments.clear()
         return removed
 
-    def fresh(self, now, settings):
-        while self.messages and now - self.messages[0]["time"] > settings.freshness_seconds:
-            self.messages.popleft()
-        while len(self.messages) > settings.context_count:
-            self.messages.popleft()
-        return list(self.messages)
+    def fresh(self, now, settings, *, prune=True):
+        messages = self.messages if prune else self.messages.copy()
+        while messages and now - messages[0]["time"] > settings.freshness_seconds:
+            messages.popleft()
+        while len(messages) > settings.context_count:
+            messages.popleft()
+        return list(messages)
 
     def add_irc(self, line, channel, bot_name, now, settings):
         self.deleted = OrderedDict((key, at) for key, at in self.deleted.items() if now - at <= 300)
@@ -252,6 +282,28 @@ class Pending:
     review_ref: object = None
     answer_model: str = ''
     request_trace: object = field(default_factory=RequestTrace)
+    mode: str = ''
+    base_delay: float | None = None
+    reply_sources: tuple = ()
+
+
+def _reply_sources(replies, channel):
+    """Keep moderation identities independent of deque eviction and worker data."""
+    for reply in replies:
+        yield dict(channel=channel, author=reply.get("target", ""), user_id=reply.get("user_id", ""))
+        for source in reply.get("source_rows", ()):
+            yield dict(channel=channel, message_id=source.get("message_id", ""),
+                       user_id=source.get("user_id", ""), author=source.get("author", ""))
+
+
+def _selector_floor(ttl):
+    # Leave short user-defined windows alone. At normal TTLs reserve time for
+    # generation and review before spending the very first HTTP attempt.
+    return min(7, ttl // 3 + 1) if ttl >= 15 else 0
+
+
+def _age_ms(seconds):
+    return max(0, int(seconds * 1000))
 
 
 @dataclass
@@ -294,9 +346,15 @@ class Autonomous:
         self.connected = False
         self.last_checked = 0
         self.next_check = 0
+        self.schema_errors = 0
+        self.previous_ttl_timeout = False
+        self.quota_skips = 0
+        self.quota_checked = 0
+        self.consecutive_silents = 0
         self.batch_started = None
         self.last_message_at = 0
         self.pending = None
+        self.preparing = None
         self.reviewing = None
         self.moderation_generation = -1
         self.executor = None
@@ -304,13 +362,50 @@ class Autonomous:
         self.paid_busy = lambda: False
         self.quota = []
         self.requests = []
+        self.greeting_checks = {}
         self.last_text = ""
         self.recent_replies = deque(maxlen=10)
         self.recent_candidates = deque(maxlen=20)
         self.consumed_ids = deque(maxlen=1000)
         self.quota_error = False
+        self._safety_stat = None
+        self._safety_invalid = False
+        self._last_ui_status = ""
+        self._last_ui_reason = ""
         self._load_quota()
         self.refresh()
+
+    def emit_status(self, last_status=None, last_reason=None):
+        """Emit safe scalar quota/status telemetry outside critical send paths."""
+        with self._state_lock:
+            now = self.clock()
+            if last_status is not None:
+                self._last_ui_status = str(last_status)
+                raw_reason = "" if last_reason is None else str(last_reason).split(",", 1)[0].strip()
+                self._last_ui_reason = raw_reason if re.fullmatch(r"[a-z0-9_]{1,48}", raw_reason) else ""
+            quota, requests = self._hourly_usage(now)
+            payload = dict(
+                enabled=bool(self.settings.enabled),
+                mode=self.settings.mode,
+                requests_used=len(requests),
+                requests_limit=int(self.settings.request_hourly_limit),
+                replies_used=len(quota),
+                replies_limit=int(self.settings.hourly_limit),
+                last_status=self._last_ui_status,
+                last_reason=self._last_ui_reason,
+                wait_reason=self._check_reason(now, quota, requests, scheduled=True),
+            )
+        emit_ui("autonomous", **payload)
+
+    def refresh_safety(self):
+        try:
+            stat = self.safety_store.path.stat()
+            marker = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            marker = None
+        if marker != self._safety_stat:
+            self._safety_stat = marker
+            self._safety_invalid = bool(self.safety_store.snapshot().error)
 
     def _print_event(self, event):
         print("AUTO_EVENT " + json.dumps(event, ensure_ascii=False), flush=True)
@@ -331,8 +426,16 @@ class Autonomous:
             if any(not isinstance(rows, list) or any(type(t) not in (int, float) or not math.isfinite(t) for t in rows)
                    for rows in (times, requests)):
                 raise ValueError("invalid quota")
+            greeting_checks = raw.get('greeting_checks', {})
+            if (not isinstance(greeting_checks, dict)
+                    or any(not isinstance(channel, str) or not re.fullmatch(r'[a-z0-9_]{1,25}', channel)
+                           or type(at) not in (int, float) or not math.isfinite(at)
+                           for channel, at in greeting_checks.items())):
+                raise ValueError('invalid greeting quota')
             self.quota = sorted(t for t in times if self.clock() - t < 3600)
             self.requests = sorted(t for t in requests if self.clock() - t < 3600)
+            self.greeting_checks = {channel: at for channel, at in greeting_checks.items()
+                                    if self.clock() - at < GREETING_INTERVAL_SECONDS}
             self.last_text = clean_text(redact_secret(str(raw.get("last_text", "")), self.cfg.get("AI_API_KEY", "")), 450)
         except (OSError, ValueError, KeyError, TypeError):
             self.quota_error = True
@@ -354,17 +457,30 @@ class Autonomous:
             self.recent_replies.clear()
             self.recent_candidates.clear()
         self.next_check = self.clock()
+        self.consecutive_silents = 0
+        self.schema_errors = 0
+        self.quota_skips = self.quota_checked = 0
         self.event("settings", reason=("Настройки повреждены: режим выключен." if revision == "invalid" else
                    "Режим выключен." if not settings.enabled else
                    "Предпросмотр включён." if settings.mode == "preview" else "Публикация включена."))
+        # refresh() also runs inside the final publication guard. Leave UI
+        # delivery to the worker's startup snapshot or the next tick.
+        self._last_ui_status = "settings"
+        self._last_ui_reason = "settings_invalid" if revision == "invalid" else ""
 
-    def schedule(self):
-        self.next_check = self.clock() + self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
+    def schedule(self, base=None, started_at=None):
+        if base is None:
+            base = self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
+        step = {'active': .05, 'balanced': .10, 'cautious': .15}[self.settings.participation]
+        factor = 1 + step * min(4, self.consecutive_silents)
+        delay = max(base, min(base * factor, .7 * self.settings.reply_ttl_seconds))
+        self.next_check = (self.clock() if started_at is None else started_at) + delay
 
     def interrupt(self):
         with self._state_lock:
             self.generation += 1
-            for pending in (self.pending, self.reviewing):
+            self.previous_ttl_timeout = False
+            for pending in (self.preparing, self.pending, self.reviewing):
                 if pending is not None and pending.cancel is not None:
                     pending.cancel.set()
             # A reward or settings change closes the old opportunity, even if
@@ -379,6 +495,8 @@ class Autonomous:
         self.connected = True
         self.interrupt()
         self.buffer.reset_session()
+        self.schema_errors = self.quota_skips = self.quota_checked = 0
+        self.consecutive_silents = 0
         self.next_check = self.clock()
 
     @state_locked
@@ -399,13 +517,17 @@ class Autonomous:
                     self.history_store.note_moderation(self.cfg["TWITCH_CHANNEL"], event)
                 removed = self.buffer.moderate(event, self.clock())
                 self.output_fragments.clear(event.user_id or None)
-                active = self.pending or self.reviewing
-                affected = active is not None and any(event.affects(row) for row in active.messages)
+                active = self.preparing or self.pending or self.reviewing
+                affected = active is not None and (
+                    any(event.affects(row) for row in active.messages)
+                    or any(row["channel"] == self.cfg["TWITCH_CHANNEL"].casefold() and event.affects(row)
+                           for row in active.reply_sources))
                 if affected or event.kind in ("all", "uncertain"):
                     if active is not None and active.cancel is not None:
                         active.cancel.set()
                     self.moderation_generation = active.generation if active is not None else self.generation
                     self.generation += 1
+                    self.previous_ttl_timeout = False
                 removed_sequences = {row["sequence"] for row in removed}
                 self.recent_replies = deque((row for row in self.recent_replies
                     if not removed_sequences.intersection(row.get("basis", ()))
@@ -428,6 +550,8 @@ class Autonomous:
             if self.connected and self.settings.enabled:
                 now = self.clock()
                 if self.buffer.add_irc(line, self.cfg["TWITCH_CHANNEL"], self.cfg["TWITCH_BOT_NAME"], now, self.settings):
+                    if now - self.last_message_at > self.settings.active_seconds:
+                        self.consecutive_silents = 0
                     if self.batch_started is None or now - self.last_message_at > self.settings.max_wait_seconds:
                         self.batch_started = now
                     self.last_message_at = now
@@ -446,25 +570,82 @@ class Autonomous:
 
     @state_locked
     def reward_reply_snapshot(self):
-        return tuple(deepcopy(row) for row in self.recent_replies)
+        rows = deepcopy(self.recent_replies)
+        for row in rows:
+            if row['source'] == 'reward' and row['target']:
+                row['text'] = clean_text(f"@{row['target']} {row['text']}", CHAT_MAX_CHARS)
+        return tuple(rows)
 
+    def _hourly_usage(self, now):
+        return ([t for t in self.quota if now - t < 3600],
+                [t for t in self.requests if now - t < 3600])
+
+    def _checking(self):
+        return self.preparing is not None or self.pending is not None or self.reviewing is not None
+
+    def _settling(self, now):
+        return (self.batch_started is not None and now - self.last_message_at < self.settings.settle_seconds
+                and now - self.batch_started < self.settings.max_wait_seconds)
+
+    def _check_reason(self, now, quota, requests, *, new_context=True, scheduled=False):
+        """Only the scheduler waits for a new batch, an idle worker and the next check."""
+        settings = self.settings
+        if self.revision == "invalid":
+            return "settings_invalid"
+        if not settings.enabled:
+            return "disabled"
+        if self.quota_error:
+            return "quota_storage_error"
+        if not self.connected:
+            return "disconnected"
+        if self.paid_busy():
+            return "paid_priority"
+        if scheduled and self._safety_invalid:
+            return "settings_invalid"
+        if scheduled and self._checking():
+            return "checking"
+        if new_context and len(requests) >= settings.request_hourly_limit:
+            return "quota_exhausted"
+        if len(quota) >= settings.hourly_limit:
+            return "publication_quota_exhausted"
+        if quota and now - quota[-1] < settings.pause_seconds:
+            return "pause"
+        if scheduled and now < self.next_check:
+            return "waiting_next_check"
+        rows = self.buffer.fresh(now, settings, prune=False) if scheduled else self.buffer.messages
+        if (not rows or now - rows[-1]["time"] > settings.active_seconds
+                or new_context and rows[-1]["sequence"] <= self.last_checked
+                or scheduled and self.batch_started is None):
+            return "no_messages"
+        if len(rows) < settings.min_messages:
+            return "min_messages"
+        if len({row["author"] for row in rows}) < settings.min_authors:
+            return "min_authors"
+        if scheduled and self._settling(now):
+            return "settling"
+        return "ready"
+
+    @state_locked
+    def wait_reason(self):
+        """Read the scheduler state without consuming chat, quota or a decision."""
+        now = self.clock()
+        return self._check_reason(now, *self._hourly_usage(now), scheduled=True)
+
+    @state_locked
     def eligible(self, *, new_context=True):
-        with self._state_lock:
-            now, settings = self.clock(), self.settings
-            self.quota = [t for t in self.quota if now - t < 3600]
-            self.requests = [t for t in self.requests if now - t < 3600]
-            rows = self.buffer.fresh(now, settings)
-            return (self.connected and settings.enabled and not self.quota_error and not self.paid_busy()
-                    and len(self.quota) < settings.hourly_limit
-                    and (not self.quota or now - self.quota[-1] >= settings.pause_seconds)
-                    and len(rows) >= settings.min_messages
-                    and len({row["author"] for row in rows}) >= settings.min_authors
-                    and now - rows[-1]["time"] <= settings.active_seconds
-                    and (not new_context or (rows[-1]["sequence"] > self.last_checked
-                                            and len(self.requests) < settings.request_hourly_limit)))
+        now = self.clock()
+        self.quota, self.requests = self._hourly_usage(now)
+        self.buffer.fresh(now, self.settings)
+        return self._check_reason(now, self.quota, self.requests, new_context=new_context) == "ready"
 
     def write_quota(self, quota, requests, text):
-        write_json(self.root / "autonomous-quota.json", {"times": quota, "requests": requests, "last_text": text})
+        write_json(self.root / "autonomous-quota.json", {"times": quota, "requests": requests, "last_text": text,
+                                                       "greeting_checks": self.greeting_checks})
+
+    def greeting_ready(self, channel=None):
+        with self._state_lock:
+            channel = (self.cfg.get('TWITCH_CHANNEL', '') if channel is None else channel).casefold()
+            return self.clock() - self.greeting_checks.get(channel, float('-inf')) >= GREETING_INTERVAL_SECONDS
 
     def consume(self, ids):
         for value in ids:
@@ -493,7 +674,8 @@ class Autonomous:
             self.recent_candidates.append((now, text))
             self.consume(basis)
 
-    def before_request(self, generation, cancel, window, local_snapshot=None):
+    def before_request(self, generation, cancel, window, local_snapshot=None, request_trace=None, channel=None,
+                       *, selected_plan=None, messages=(), new_ids=()):
         """Reserve each attempted HTTP call durably, from the AI worker."""
         with self._state_lock:
             if not self.safety_store.is_current(current_policy()):
@@ -515,13 +697,36 @@ class Autonomous:
                 raise RequestCancelled()
             if len(self.requests) >= self.settings.request_hourly_limit:
                 raise RequestCancelled(code='quota_exhausted')
+            selecting = request_trace is not None and request_trace.stage == 'selector_request'
+            floor = _selector_floor(self.settings.reply_ttl_seconds) if selecting else 0
+            considers_greeting = selecting and request_trace.considers_greeting
+            channel = (self.cfg.get('TWITCH_CHANNEL', '') if channel is None else channel).casefold()
+            if considers_greeting and not self.greeting_ready(channel):
+                if not request_trace.has_non_greeting_opportunity:
+                    raise RequestCancelled()
+                # Keep a real new question eligible if the greeting snapshot
+                # changed. A selected greeting will be rejected before generation.
+                request_trace.considers_greeting = False
+                considers_greeting = False
             remaining = window.remaining(self.clock(), self.monotonic_clock())
-            if remaining <= 0:
+            if selecting:
+                request_trace.metadata['basis_age_ms'] = _age_ms(self.settings.reply_ttl_seconds - remaining)
+            if remaining <= 0 or remaining < floor:
                 raise RequestCancelled(code='ttl_expired')
+            if selected_plan is not None:
+                # Prompt preparation can outlive the selected opportunity. Keep
+                # this final freshness check and HTTP reservation under one lock.
+                self.before_generation(selected_plan, messages, new_ids, generation, cancel, window, request_trace)
             requests = self.requests + [self.clock()]
+            previous_greeting_checks = self.greeting_checks
+            if considers_greeting:
+                self.greeting_checks = {name: at for name, at in previous_greeting_checks.items()
+                                        if self.clock() - at < GREETING_INTERVAL_SECONDS}
+                self.greeting_checks[channel] = self.clock()
             try:
                 self.write_quota(self.quota, requests, self.last_text)
             except OSError:
+                self.greeting_checks = previous_greeting_checks
                 self.quota_error = True
                 raise RequestCancelled(code='quota_storage_error') from None
             self.requests = requests
@@ -542,10 +747,13 @@ class Autonomous:
                 elif not self.safety_store.is_current(current_policy()):
                     code = 'policy_changed'
             remaining = window.remaining(self.clock(), self.monotonic_clock())
-            if not code and remaining <= 0:
+            if selecting:
+                request_trace.metadata['basis_age_ms'] = _age_ms(self.settings.reply_ttl_seconds - remaining)
+            if not code and (remaining <= 0 or remaining < floor):
                 code = 'ttl_expired'
             if code:
                 previous = requests[:-1]
+                self.greeting_checks = previous_greeting_checks
                 try:
                     self.write_quota(self.quota, previous, self.last_text)
                 except OSError:
@@ -553,25 +761,34 @@ class Autonomous:
                     raise RequestCancelled(code='quota_storage_error') from None
                 self.requests = previous
                 raise RequestCancelled(code=code)
-            return min(20, remaining)
+            # The transport applies its own timeout cap. Preserve the full TTL
+            # for distinguishing a short deadline from an upstream timeout.
+            return remaining
 
-    def before_generation(self, plan, messages, new_ids, generation, cancel, window):
+    def before_generation(self, plan, messages, new_ids, generation, cancel, window, request_trace=None):
         with self._state_lock:
             window.tighten(max(row["time"] for row in messages if row["sequence"] in plan.basis)
                            + self.settings.reply_ttl_seconds)
             decision = Decision("reply", target=plan.target, basis=plan.basis, reason=plan.reason)
             if (cancel.is_set() or generation != self.generation
                     or window.remaining(self.clock(), self.monotonic_clock()) <= 0
-                    or set(plan.basis).intersection(self.consumed_ids)
-                    or not still_relevant(decision, messages, self.buffer.fresh(self.clock(), self.settings),
-                                          new_ids, self.clock(), self.settings)):
+                    or set(plan.basis).intersection(self.consumed_ids)):
                 raise RequestCancelled(code='ttl_expired' if window.remaining(self.clock(), self.monotonic_clock()) <= 0 else 'cancelled')
+            if not still_relevant(decision, messages, self.buffer.fresh(self.clock(), self.settings),
+                                  new_ids, self.clock(), self.settings,
+                                  observer_greeting=bool(request_trace and request_trace.observer_greeting)):
+                raise RequestCancelled(code='stale_context')
 
     async def finish_history(self, pending, status, *, decision=None, reason="", sent_text=""):
+        if decision and decision.basis:
+            times = [row["time"] for row in pending.messages if row["sequence"] in decision.basis]
+            if times:
+                pending.request_trace.metadata["basis_age_ms"] = _age_ms(self.clock() - max(times))
         if self.history_store is None:
             return
         ref = pending.history_ref
         record_id = ref[0] if ref else None
+        mode = pending.mode or self.settings.mode
         if record_id is None:
             # Injectable request implementations may omit the observer. Keep
             # only their explicit anchors, never attach the entire chat batch.
@@ -582,8 +799,8 @@ class Autonomous:
                             if row["sequence"] in decision.basis], "basis": list(decision.basis)}
             record_id = await asyncio.to_thread(self.history_store.add, "autonomous",
                 "silent" if decision is not None and decision.action == "silent" else "generated" if decision else status,
-                channel=self.cfg.get("TWITCH_CHANNEL", ""), model=self.cfg.get("AI_MODEL", ""),
-                mode=self.settings.mode, viewer=decision.target if decision else "",
+                channel=self.cfg.get("TWITCH_CHANNEL", ""), model=pending.answer_model or self.cfg.get("AI_MODEL", ""),
+                mode=mode, viewer=decision.target if decision else "",
                 action=decision.action if decision else "", answer=decision.reply if context is not None else "",
                 reason=decision.reason if decision else reason, context=context)
             if ref is not None:
@@ -607,24 +824,42 @@ class Autonomous:
                 fields["reason"] = reason
             await asyncio.to_thread(self.history_store.update, record_id, detail_status, **fields)
             review = pending.review_ref[0] if pending.review_ref else None
-            if reason in ("moderation_cancelled", "policy_changed") and (review is None or reason not in review.reasons):
-                review = replace(review or SafetyReview("cancelled", ""), status="cancelled", text="",
-                                 reasons=(reason,), stage="publication")
+            if review is not None and (
+                    (status in ("skipped", "cancelled") and review.allowed)
+                    or (reason in ("moderation_cancelled", "policy_changed") and reason not in review.reasons)):
+                review = replace(review, status="cancelled", text="",
+                                 reasons=(reason or "cancelled",), stage="publication")
             if review is None:
                 review = SafetyReview('local_allowed' if status in {'silent', 'sent', 'preview'} else
                                       'error' if status in {'error', 'send_error'} else 'cancelled', '',
                                       (reason,) if reason else (), stage=pending.request_trace.stage)
             if review is not None:
-                review = replace(review, http_attempts=pending.request_trace.counts(),
-                                 twitch_attempted=pending.request_trace.twitch_attempted)
+                trace = pending.request_trace
+                review = replace(review, http_attempts=trace.counts(), twitch_attempted=trace.twitch_attempted,
+                                 reasons=review.reasons + tuple(trace.diagnostics),
+                                 context_metadata=review.context_metadata + tuple(trace.metadata.items()))
                 await asyncio.to_thread(self.history_store.safety_event,
-                    "preview" if self.settings.mode == "preview" else "autonomous", review, record_id=record_id)
+                    "preview" if mode == "preview" else "autonomous", review, record_id=record_id)
+
+    async def record_selector_skip(self, reason, expired=0, *, basis_age_ms=None):
+        if self.history_store is None:
+            return
+        metadata = dict(ttl_skips=expired, quota_skips=self.quota_skips, backoff=self.consecutive_silents, candidates=0)
+        if basis_age_ms is not None:
+            metadata['basis_age_ms'] = basis_age_ms
+        review = SafetyReview('cancelled', '', (reason,), stage='selector_request',
+                              http_attempts=(0, 0, 0), twitch_attempted=False,
+                              context_metadata=tuple(metadata.items()))
+        self.quota_skips = 0
+        await asyncio.to_thread(self.history_store.safety_event,
+                                'preview' if self.settings.mode == 'preview' else 'autonomous', review)
 
     async def tick(self):
         if self.history_store is not None:
             await asyncio.to_thread(self.history_store.flush_moderation)
         self.refresh()
         self.refresh_local()
+        self.refresh_safety()
         if self.pending is not None and self.pending.future.done():
             pending = self.pending
             self.pending = None
@@ -632,7 +867,8 @@ class Autonomous:
             with policy_scope(self.safety_store, pending.policy):
                 def current():
                     self.refresh()
-                    return (self.safety_store.is_current(current_policy()) and pending.generation == self.generation and self.eligible(new_context=False)
+                    return (self.safety_store.is_current(current_policy()) and pending.generation == self.generation
+                            and (pending.cancel is None or not pending.cancel.is_set()) and self.eligible(new_context=False)
                             and (pending.local_snapshot is None or self.local_manager.is_current(pending.local_snapshot))
                             and (pending.window is None or pending.window.remaining(self.clock(), self.monotonic_clock()) > 0)
                             and self.clock() - pending.started_at <= self.settings.reply_ttl_seconds)
@@ -654,16 +890,28 @@ class Autonomous:
                 # Consume completion even if publication has become ineligible.
                 # Its failure code is evidence; a successful stale result still cannot publish.
                 completion_error = None
+                cooldown = False
                 try:
                     result = pending.future.result()
                 except Exception as exc:
                     completion_error = exc
+                schema_error = isinstance(completion_error, ParticipationError) and (
+                    completion_error.code.startswith('autonomous_selection_schema') or
+                    completion_error.code in {'autonomous_selection_json', 'autonomous_selection_roles'})
+                if pending.generation == self.generation:
+                    if schema_error:
+                        self.schema_errors += 1
+                    elif pending.request_trace.attempts['selector'] or pending.request_trace.selector_silent:
+                        self.schema_errors = 0
                 if completion_error is None and not current():
-                    await self.finish_history(pending, "skipped", reason=cancellation_reason('cancelled'))
+                    cancel_code = cancellation_reason('cancelled')
+                    await self.finish_history(pending, "skipped", reason=cancel_code)
                     self.event("error" if self.quota_error else "skipped", reason=(
                         "Не удалось сохранить счётчик AI-запросов. Самостоятельные запросы остановлены."
                         if self.quota_error else
                         "Подготовленная реплика отменена: изменились настройки, контекст или очередь наград либо истёк срок ответа."))
+                    self.emit_status("error" if self.quota_error else "skipped",
+                                     "quota_storage_error" if self.quota_error else cancel_code)
                 else:
                     try:
                         stage = "autonomous_validation"
@@ -681,17 +929,25 @@ class Autonomous:
                         check_basis(decision, pending.messages, pending.new_ids)
                         if redact_secret(decision.reply, self.cfg.get("AI_API_KEY", "")) != decision.reply:
                             raise ValueError("secret in reply")
+                        invalid_reason = 'cancelled'
                         def valid(*, lease_reserved=False):
-                            return (current() and not set(decision.basis).intersection(self.consumed_ids)
-                                    and (not isinstance(local_bundle, LocalBundle)
-                                         or self.local_manager.is_current(local_bundle.snapshot))
-                                    and (creative_card_id is None or lease_reserved
-                                         or self.local_manager.is_allowed(local_bundle, creative_card_id))
-                                    and still_relevant(decision, pending.messages,
-                                        self.buffer.fresh(self.clock(), self.settings), pending.new_ids, self.clock(), self.settings))
+                            nonlocal invalid_reason
+                            invalid_reason = 'cancelled'
+                            if (not current() or set(decision.basis).intersection(self.consumed_ids)
+                                    or (isinstance(local_bundle, LocalBundle)
+                                        and not self.local_manager.is_current(local_bundle.snapshot))
+                                    or (creative_card_id is not None and not lease_reserved
+                                        and not self.local_manager.is_allowed(local_bundle, creative_card_id))):
+                                return False
+                            if not still_relevant(decision, pending.messages,
+                                    self.buffer.fresh(self.clock(), self.settings), pending.new_ids, self.clock(), self.settings,
+                                    observer_greeting=pending.request_trace.observer_greeting):
+                                invalid_reason = 'stale_context'
+                                return False
+                            return True
                         def validate_reservation(*, lease_reserved=False):
                             if not valid(lease_reserved=lease_reserved):
-                                raise RequestCancelled(code=cancellation_reason('cancelled'))
+                                raise RequestCancelled(code=cancellation_reason(invalid_reason))
                         text = decision.reply
                         approval = None
                         if decision.action != "silent" and valid():
@@ -700,7 +956,17 @@ class Autonomous:
                             target_id = addressed.get("user_id", "")
                             if self.output_fragments.check(decision.text, target_id, "public-replies"):
                                 raise SafetyBlocked(SafetyReview("blocked", "", ("privacy_blocked",)))
-                            scene = "\n".join(row["text"] for row in pending.messages if row["sequence"] in decision.basis)
+                            try:
+                                # Journal prompts, viewer notes and recent replies are not review inputs.
+                                generated = pending.history_ref[1] if pending.history_ref else None
+                                evidence = {key: generated[key] for key in (
+                                    "conversation", "participation_plan", "confirmed_recipients", "participation_mode")
+                                    if isinstance(generated, dict) and key in generated}
+                                scene = capture_autonomous_context(self.cfg, decision, pending.messages, evidence)
+                            except (PrivacyViolation, PrivacyAnalysisLimit, PrivacyCheckError):
+                                raise
+                            except (ValueError, TypeError, KeyError, OverflowError):
+                                raise ParticipationError('autonomous_review_context') from None
                             approval = await asyncio.to_thread(review_candidate, self.cfg, pending.answer_model or self.cfg.get("AI_MODEL", ""), text,
                                 kind="autonomous", target=decision.target, context=scene, limit=min(self.settings.max_chars, 450),
                                 before_request=lambda: self.before_request(pending.generation, pending.cancel, pending.window, pending.local_snapshot),
@@ -709,7 +975,6 @@ class Autonomous:
                             if pending.review_ref is not None:
                                 pending.review_ref[0] = approval
                             if not self.safety_store.is_current(current_policy()):
-                                from dataclasses import replace
                                 approval = replace(approval, status='cancelled', text='', reasons=('policy_changed',))
                                 if pending.review_ref is not None:
                                     pending.review_ref[0] = approval
@@ -721,28 +986,33 @@ class Autonomous:
                         if self.last_text:
                             previous.append(self.last_text)
                         if decision.action == "silent":
+                            if pending.request_trace.selector_silent:
+                                self.consecutive_silents = min(4, self.consecutive_silents + 1)
                             await self.finish_history(pending, "silent", decision=decision)
                             self.event("silent", action=decision.action, reason=decision.reason)
-                        elif not valid():
-                            reason = cancellation_reason('Повод устарел или обсуждение сменилось.')
+                            self.emit_status("silent", decision.reason)
+                        elif not valid() or (decision.action == "reply" and not decision.target and not self.settings.allow_unaddressed):
+                            reason = cancellation_reason(invalid_reason)
                             await self.finish_history(pending, "skipped", decision=decision, reason=reason)
                             self.event("skipped", reason=reason)
+                            self.emit_status("skipped", reason)
                         elif repeats(text, previous):
                             await self.finish_history(pending, "skipped", decision=decision, reason="Повтор недавней реплики или вопроса.")
                             self.event("skipped", reason="Повтор недавней реплики или вопроса.")
+                            self.emit_status("skipped", "repeated_reply")
                         elif self.settings.mode == "preview":
-                            await self.finish_history(pending, "preview", decision=decision)
-                            if not valid():
-                                reason = cancellation_reason('Повод устарел.')
-                                await self.finish_history(pending, "skipped", reason=reason)
-                                self.event("skipped", reason=reason)
-                            else:
-                                with publication_guard(text, approval, limit=min(self.settings.max_chars, 450), target=decision.target):
-                                    self.reserve(text, decision.basis, before_commit=validate_reservation)
+                            # No await between the final reservation and display.
+                            # SQLite records the outcome once, after this boundary.
+                            with self._state_lock, publication_guard(text, approval,
+                                    limit=min(self.settings.max_chars, 450), target=decision.target):
+                                self.reserve(text, decision.basis, before_commit=validate_reservation)
+                                self.consecutive_silents = 0
                                 self.event("preview", text, decision.reason,
                                            reason=("Творческая карточка в предпросмотре: " + redact_secret(
                                                creative_card_id, self.cfg.get("AI_API_KEY", ""))) if creative_card_id else "",
                                            target=decision.target, basis=decision.basis)
+                            await self.finish_history(pending, "preview", decision=decision)
+                            self.emit_status("preview", decision.reason)
                         else:
                             kwargs = {"local_bundle": local_bundle, "creative_card_id": creative_card_id} if creative_card_id is not None else {}
                             kwargs["approval"] = approval
@@ -758,13 +1028,16 @@ class Autonomous:
                                 self.output_fragments.check(decision.text, target_id, "public-replies", remember=True)
                                 self.remember_reply(text, target=decision.target, basis=decision.basis,
                                                     user_id=target_id, source_rows=pending.messages)
+                                self.consecutive_silents = 0
                             final_reason = ('moderation_cancelled' if pending.generation == self.moderation_generation else
-                                            '' if sent else cancellation_reason('Реплика уступила приоритет или была отменена.'))
+                                            '' if sent else cancellation_reason(invalid_reason))
                             await self.finish_history(pending, "sent" if sent else "skipped", decision=decision,
                                 sent_text=text if sent else "", reason=final_reason)
                             self.event("published" if sent else "skipped", text if sent else "", decision.reason,
                                        final_reason,
                                        target=decision.target if sent else "", basis=decision.basis if sent else ())
+                            self.emit_status("published" if sent else "skipped",
+                                             decision.reason if sent else (final_reason if re.fullmatch(r"[a-z0-9_]{1,48}", final_reason) else "cancelled"))
                     except (SafetyBlocked, PrivacyViolation, PrivacyAnalysisLimit, PrivacyCheckError) as exc:
                         review = (exc.review if isinstance(exc, SafetyBlocked) else
                             SafetyReview('blocked' if isinstance(exc, PrivacyViolation) else 'error', '',
@@ -775,14 +1048,23 @@ class Autonomous:
                         reason = ','.join(review.reasons)
                         await self.finish_history(pending, 'error' if review.status == 'error' else 'cancelled' if review.status == 'cancelled' else 'rejected', reason=reason)
                         self.event("skipped", reason=reason)
+                        self.emit_status("error" if review.status == "error" else "skipped", reason)
                     except RequestCancelled as exc:
+                        if exc.code == 'ttl_expired' and pending.request_trace.stage == 'selector_request':
+                            metadata = pending.request_trace.metadata
+                            metadata['ttl_skips'] = metadata.get('ttl_skips', 0) + metadata.get('candidates', 0)
                         status = 'error' if exc.code == 'quota_storage_error' else 'cancelled'
                         if pending.review_ref is not None:
-                            pending.review_ref[0] = SafetyReview(status, '', (exc.code,), stage=pending.request_trace.stage)
+                            previous_review = pending.review_ref[0]
+                            pending.review_ref[0] = (
+                                replace(previous_review, status=status, text='', reasons=(exc.code,), stage='publication')
+                                if previous_review is not None else
+                                SafetyReview(status, '', (exc.code,), stage=pending.request_trace.stage))
                         await self.finish_history(pending, status, reason=exc.code)
                         self.event('error' if status == 'error' else 'skipped', reason=(
                             'Не удалось сохранить счётчик AI-запросов. Самостоятельные запросы остановлены.'
                             if status == 'error' else exc.code))
+                        self.emit_status('error' if status == 'error' else 'skipped', exc.code)
                     except Exception as exc:
                         code = exc.code if isinstance(exc, ParticipationError) else "autonomous_timeout" if isinstance(exc, TimeoutError) else stage
                         if pending.review_ref is not None:
@@ -790,77 +1072,149 @@ class Autonomous:
                         await self.finish_history(pending, "send_error" if code == "autonomous_send" else "error", reason=code)
                         # Raw rejected provider payloads and credentials are never retained.
                         self.event("error", reason=code)
+                        self.emit_status("error", code)
+                        cooldown = not schema_error or self.schema_errors >= 3
+            with self._state_lock:
+                if pending.generation == self.generation:
+                    diagnostics = pending.request_trace.diagnostics
+                    if "timeout_ttl_budget" in diagnostics:
+                        cooldown = self.previous_ttl_timeout
+                    elif "timeout_upstream" in diagnostics or "timeout_http" in diagnostics:
+                        cooldown = True
+                    self.previous_ttl_timeout = "timeout_ttl_budget" in diagnostics and not cooldown
+                    if cooldown:
                         self.next_check = self.clock() + max(120, self.settings.check_max_seconds)
+                        self.schema_errors = 0
+                    else:
+                        self.schedule(pending.base_delay, pending.started_at)
             self.reviewing = None
-        if self.pending is not None or self.reviewing is not None or self.clock() < self.next_check:
+        if self._checking() or self.clock() < self.next_check:
+            self.emit_status()
             return
         now = self.clock()
-        if (not self.eligible() or self.batch_started is None or
-                (now - self.last_message_at < self.settings.settle_seconds
-                 and now - self.batch_started < self.settings.max_wait_seconds)):
+        if not self.settings.enabled or self.batch_started is None:
+            self.emit_status()
+            return
+        if not self.eligible():
+            if len(self.requests) >= self.settings.request_hourly_limit or len(self.quota) >= self.settings.hourly_limit:
+                first_skip = not self.quota_checked
+                self.quota_skips += max(0, self.buffer.sequence - max(self.last_checked, self.quota_checked))
+                self.quota_checked = self.buffer.sequence
+                if first_skip and self.quota_skips:
+                    reason = ('quota_exhausted' if len(self.requests) >= self.settings.request_hourly_limit
+                              else 'publication_quota_exhausted')
+                    await self.record_selector_skip(reason)
+                    self.emit_status("skipped", reason)
+                    return
+            self.emit_status()
+            return
+        if self._settling(now):
+            self.emit_status()
             return
         policy = self.safety_store.snapshot()
+        self._safety_invalid = bool(policy.error)
         if policy.error:
             if not getattr(self, '_safety_error_reported', False):
                 self._safety_error_reported = True
                 self.event('error', reason='settings_invalid')
+                self.emit_status('error', 'settings_invalid')
                 if self.history_store is not None:
                     await asyncio.to_thread(self.history_store.safety_event, 'autonomous',
                         SafetyReview('error', '', ('settings_invalid',), policy_version=policy.version))
             return
         self._safety_error_reported = False
         rows = tuple(dict(row) for row in self.buffer.fresh(now, self.settings))
-        new_ids = frozenset(row["sequence"] for row in rows if row["sequence"] > self.last_checked
-                            and now - row["time"] <= self.settings.reply_ttl_seconds)
+        ttl = self.settings.reply_ttl_seconds
+        new_rows = [row for row in rows if row["sequence"] > self.last_checked]
+        new_ids = frozenset(row["sequence"] for row in new_rows if now - row["time"] <= ttl)
+        expired = len(new_rows) - len(new_ids)
         self.last_checked = rows[-1]["sequence"]
         self.batch_started = None
-        if not new_ids:
+        self.quota_checked = 0
+        if not new_rows:
             return
-        self.schedule()
+        age = max(0, now - max(row["time"] for row in new_rows))
+        if ttl <= age or ttl - age < _selector_floor(ttl):
+            await self.record_selector_skip('ttl_expired', len(new_rows), basis_age_ms=_age_ms(age))
+            self.emit_status("skipped", "ttl_expired")
+            return
+        base_delay = self.choose_delay(self.settings.check_min_seconds, self.settings.check_max_seconds)
         if self.executor is None:
             self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autonomous-ai")
         # Recognition and HTTP both run in the same background worker, never in IRC's event loop.
         generation, cancel = self.generation, Event()
         request_trace = RequestTrace()
-        deadline = min(now + self.settings.reply_ttl_seconds,
-                       max(row["time"] for row in rows if row["sequence"] in new_ids) + self.settings.reply_ttl_seconds)
+        request_trace.metadata.update(new_messages=len(new_ids), candidates=0, backoff=self.consecutive_silents,
+                                      ttl_skips=expired, quota_skips=self.quota_skips, basis_age_ms=_age_ms(age))
+        self.quota_skips = 0
+        selected_plan = None
+        request_channel = self.cfg.get('TWITCH_CHANNEL', '').casefold()
+        deadline = now + ttl - age
         window = RequestWindow(deadline, self.monotonic_clock() + max(0, deadline - now))
         local_snapshot = self.local_manager.snapshot() if self.local_manager is not None else None
+        def prepare_selection(freshest):
+            # A newer filtered acknowledgement cannot extend a real candidate's TTL.
+            window.tighten(freshest + ttl)
+            request_trace.metadata['basis_age_ms'] = _age_ms(self.clock() - freshest)
+
+        def prepare_generation(plan):
+            nonlocal selected_plan
+            self.before_generation(plan, rows, new_ids, generation, cancel, window, request_trace)
+            selected_plan = plan
+
+        recent_replies = tuple(dict(row) for row in self.recent_replies
+                               if now - row["time"] < 3600 and row.get("channel", request_channel).casefold() == request_channel)
         kwargs = {"profiles": deepcopy(self.profiles), "memory_data": deepcopy(self.memory_data), "new_ids": new_ids,
                   "request_trace": request_trace,
                   "consumed_ids": tuple(self.consumed_ids),
-                  "recent_replies": tuple(dict(row) for row in self.recent_replies if now - row["time"] < 3600),
-                  "before_request": lambda: self.before_request(generation, cancel, window, local_snapshot),
-                  "before_generation": lambda plan: self.before_generation(plan, rows, new_ids, generation, cancel, window)}
+                  "recent_replies": recent_replies,
+                  "greeting_ready": self.greeting_ready(request_channel),
+                  "before_request": lambda: self.before_request(generation, cancel, window, local_snapshot,
+                                                                 request_trace, request_channel,
+                                                                 selected_plan=selected_plan, messages=rows, new_ids=new_ids),
+                  "before_selection": prepare_selection, "before_generation": prepare_generation}
         if self.local_manager is not None:
             kwargs.update(local_manager=self.local_manager, local_snapshot=local_snapshot)
         history_ref = [None, None]
+        pending = Pending(None, generation, rows, new_ids, now, cancel, window, local_snapshot,
+                          history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode,
+                          base_delay, reply_sources=tuple(_reply_sources(recent_replies, request_channel)))
+        self.preparing = pending
+        try:
+            # Report checking before submission, never from a reservation callback.
+            self.emit_status()
+            if self.history_store is not None:
+                mode = self.settings.mode
+                request_cfg = dict(self.cfg)
+                history_ref[0] = await asyncio.to_thread(self.history_store.add, "autonomous", "generating",
+                    channel=request_cfg.get("TWITCH_CHANNEL", ""), model=request_cfg.get("AI_MODEL", ""), mode=mode)
+        finally:
+            self.preparing = None
         if self.history_store is not None:
-            mode = self.settings.mode
-            request_cfg = dict(self.cfg)
-            history_ref[0] = await asyncio.to_thread(self.history_store.add, "autonomous", "generating",
-                channel=request_cfg.get("TWITCH_CHANNEL", ""), model=request_cfg.get("AI_MODEL", ""), mode=mode)
             if generation != self.generation or not self.connected:
-                await asyncio.to_thread(self.history_store.update, history_ref[0], "cancelled",
-                    reason="Повод отменён до обращения к AI.")
+                await self.finish_history(pending, "cancelled",
+                    reason='moderation_cancelled' if generation == self.moderation_generation else 'cancelled')
                 return
-            def generated(decision, context):
+        def generated(decision, context):
+            # The review snapshot is independent of SQLite journaling. It stays
+            # tied to this generation/cancellation object, including headless use.
+            history_ref[1] = context if not cancel.is_set() else None
+            if self.history_store is not None:
                 status = "silent" if decision.action == "silent" else "cancelled" if cancel.is_set() else "generated"
                 fields = dict(channel=request_cfg.get("TWITCH_CHANNEL", ""), model=request_cfg.get("AI_MODEL", ""),
                     mode=mode, viewer=decision.target, action=decision.action,
                     answer="", reason="moderation_cancelled" if cancel.is_set() else decision.reason)
                 # Do not persist an unreviewed candidate or a late deleted scene.
-                history_ref[1] = context if not cancel.is_set() else None
                 context = None
                 if history_ref[0]:
                     self.history_store.update(history_ref[0], status, context=context, **fields)
                 else:
                     history_ref[0] = self.history_store.add("autonomous", status, context=context, **fields)
-            kwargs["on_result"] = generated
+        kwargs["on_result"] = generated
         from functools import partial
         request = partial(run_with_policy, self.safety_store, policy, self.request)
         future = self.executor.submit(request, dict(self.cfg), rows, self.settings, **kwargs)
-        self.pending = Pending(future, generation, rows, new_ids, now, cancel, window, local_snapshot, history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace)
+        self.pending = replace(pending, future=future)
         self.event("pending", reason="Выбираю один разговор; при уместном поводе подготовлю реплику.")
 
     @state_locked

@@ -14,7 +14,29 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                               QStylePainter, QStyledItemDelegate, QLayout)
 from studio_controls import StudioScrollBar, OrbitScrollArea, OrbitTabBar, PixelScrollController, colors, mix, stop_parent_scroll
 from studio_surfaces import GlowSurface
-from studio_motion import SpringMotion
+from studio_motion import SpringMotion, pause_background
+
+
+class SessionRefresh(QTimer):
+    """One read when shown, then periodic reads only for a live session."""
+    def __init__(self, page, interval, periodic):
+        super().__init__(page)
+        self.setInterval(interval)
+        self.timeout.connect(periodic)
+        self._session = ""
+
+    def set_session(self, session):
+        if self._session == session:
+            return
+        self._session = session
+        self.stop()
+        if session and self.parent().isVisible():
+            self.shown()
+
+    def shown(self):
+        if self._session:
+            self.start()
+        self.parent().refresh()
 
 
 class StudioButton(QPushButton):
@@ -22,6 +44,7 @@ class StudioButton(QPushButton):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._layouts = {}
         self._hover = 0.0
         self._hover_animation = SpringMotion(self, 0., self._advance_hover, frequency=30)
         self._selected = float(self.isChecked())
@@ -85,10 +108,16 @@ class StudioButton(QPushButton):
         super().hideEvent(event)
 
     def _text_layout(self, width):
-        caption = self.text().replace("&&", "\0").replace("&", "").replace("\0", "&")
-        layout = QTextLayout(caption, self.font())
+        text, font = self.text(), self.font()
+        chip = self.property("variant") == "chip"
+        key = text, font.key(), width, chip, self.devicePixelRatioF()
+        if key in self._layouts:
+            return self._layouts[key]
+        caption = text.replace("&&", "\0").replace("&", "").replace("\0", "&")
+        layout = QTextLayout(caption, font)
+        layout.setCacheEnabled(True)
         option = QTextOption()
-        option.setWrapMode(QTextOption.NoWrap if self.property("variant") == "chip" else QTextOption.WordWrap)
+        option.setWrapMode(QTextOption.NoWrap if chip else QTextOption.WordWrap)
         option.setAlignment(Qt.AlignLeft)
         layout.setTextOption(option)
         layout.beginLayout()
@@ -101,6 +130,9 @@ class StudioButton(QPushButton):
             line.setPosition(QPointF(0, height))
             height += line.height()
         layout.endLayout()
+        if len(self._layouts) >= 4:
+            self._layouts.pop(next(iter(self._layouts)))
+        self._layouts[key] = layout, height
         return layout, height
 
     def minimumSizeHint(self):
@@ -295,7 +327,13 @@ class ContainedWheel:
 
 
 class ScrollListView(ContainedWheel, QListView):
-    pass
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        popup = self.window()
+        if popup is not self:
+            shape = popup.findChild(PopupShape, options=Qt.FindDirectChildrenOnly)
+            if shape is not None:
+                shape.update_mask()
 
 
 class ScrollListWidget(ContainedWheel, QListWidget):
@@ -391,31 +429,41 @@ class ScrollPlainTextEdit(QTextEdit):
         event.accept()
 
 
-class PopupShape(QObject):
-    """Clip the actual popup window, including the native background behind it."""
+class PopupShape(QFrame):
+    """Clip the popup window and paint its rounded backing without filtering QComboBoxPrivateContainer."""
     def __init__(self, popup):
         super().__init__(popup)
-        self.popup = popup
-        popup.installEventFilter(self)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAutoFillBackground(False)
+        self.lower()
+        self.show()
 
     def update_mask(self):
+        popup = self.parentWidget()
+        if popup is None:
+            return
+        rect = popup.rect()
+        if rect.isEmpty():
+            return
+        if self.geometry() != rect:
+            self.setGeometry(rect)
         path = QPainterPath()
-        path.addRoundedRect(QRectF(self.popup.rect()), 16, 16)
-        self.popup.setMask(QRegion(path.toFillPolygon().toPolygon()))
+        path.addRoundedRect(QRectF(rect), 16, 16)
+        mask = QRegion(path.toFillPolygon().toPolygon())
+        if popup.mask() != mask:
+            popup.setMask(mask)
 
-    def eventFilter(self, watched, event):
-        if event.type() == QEvent.Resize:
-            self.update_mask()
-        elif event.type() == QEvent.Paint:
-            # QComboBox's private container bypasses QFrame's styled paint
-            # path on Windows. Paint its actual window, not an inner view.
-            painter = QPainter(watched)
+    def paintEvent(self, event):
+        c = colors()
+        painter = QPainter(self)
+        try:
             painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
-            painter.setPen(QPen(QColor(colors()["border"]), 1))
-            painter.setBrush(QColor(colors()["raised"]))
-            painter.drawRoundedRect(QRectF(watched.rect()).adjusted(.5, .5, -.5, -.5), 16, 16)
-            return True
-        return False
+            painter.setPen(QPen(QColor(c["border"]), 1))
+            painter.setBrush(QColor(c["raised"]))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 16, 16)
+        finally:
+            painter.end()
 
 
 class NoWheelComboBox(QComboBox):
@@ -530,12 +578,18 @@ class ReadingText(ScrollPlainTextEdit):
         self.setProperty("emphasis", emphasis)
         self.setAccessibleName(name)
         self._maximum_reading_height = maximum
+        self._prose_fit = None
         self.setMinimumHeight(44)
         self.textChanged.connect(self._fit_prose)
 
     def _fit_prose(self):
         width = max(100, self.viewport().width() - 6)
-        rect = self.fontMetrics().boundingRect(0, 0, width, 100000, Qt.TextWordWrap, self.toPlainText() or " ")
+        text = self.toPlainText() or " "
+        signature = width, text, self.font().key()
+        if signature == self._prose_fit:
+            return
+        self._prose_fit = signature
+        rect = self.fontMetrics().boundingRect(0, 0, width, 100000, Qt.TextWordWrap, text)
         self.setFixedHeight(max(44, min(self._maximum_reading_height, rect.height() + 12)))
 
     def resizeEvent(self, event):
@@ -591,32 +645,25 @@ def menu_icon():
 
 
 class SlidingSidebar(QWidget):
-    """Clip a fixed-width panel while its enclosing column animates."""
-
+    """Change the occupied column once without relaying out each page per frame."""
     def __init__(self, width=200):
         super().__init__()
         self.panel_width = width
         self.panel = QFrame(self)
         self.panel.setObjectName("sidebar")
         self.panel.setFixedWidth(width)
+        self._expanded = True
         self.setFixedWidth(width)
-        self.animation = QVariantAnimation(self)
-        self.animation.setDuration(200)
-        self.animation.setEasingCurve(QEasingCurve.InOutCubic)
-        self.animation.valueChanged.connect(lambda value: self.setFixedWidth(round(value)))
-        self.animation.finished.connect(lambda: self.panel.setVisible(self.width() > 0))
 
-    def set_expanded(self, expanded, animate=True):
-        self.animation.stop()
-        self.panel.show()
-        target = self.panel_width if expanded else 0
-        if animate:
-            self.animation.setStartValue(self.width())
-            self.animation.setEndValue(target)
-            self.animation.start()
-        else:
+    def set_expanded(self, expanded):
+        self._expanded = expanded
+        self.finish()
+
+    def finish(self):
+        target = self.panel_width if self._expanded else 0
+        if self.minimumWidth() != target or self.maximumWidth() != target:
             self.setFixedWidth(target)
-            self.panel.setVisible(expanded)
+        self.panel.setVisible(self._expanded)
 
     def resizeEvent(self, event):
         self.panel.setFixedHeight(event.size().height())
@@ -880,6 +927,16 @@ def field(title: str, widget: QWidget, hint: str = "") -> QWidget:
     return container
 
 
+def reveal_field(widget):
+    ancestor = widget.parentWidget()
+    while ancestor is not None:
+        if isinstance(ancestor, QScrollArea) and ancestor.widget() is not None:
+            center = widget.mapTo(ancestor.widget(), widget.rect().center())
+            margin = min(widget.height() // 2 + 12, ancestor.viewport().height() // 2)
+            ancestor.ensureVisible(center.x(), center.y(), 0, margin)
+        ancestor = ancestor.parentWidget()
+
+
 def field_error(widget, message):
     error = getattr(widget, "_field_error", None)
     if error is not None:
@@ -887,11 +944,7 @@ def field_error(widget, message):
         error.setVisible(bool(message))
     widget.setAccessibleDescription(message)
     widget.setFocus()
-    ancestor = widget.parentWidget()
-    while ancestor is not None:
-        if isinstance(ancestor, QScrollArea):
-            QTimer.singleShot(0, lambda area=ancestor, target=widget: area.ensureWidgetVisible(target))
-        ancestor = ancestor.parentWidget()
+    QTimer.singleShot(0, widget, lambda: reveal_field(widget))
 
 
 class Disclosure(QWidget):
@@ -943,16 +996,6 @@ class Disclosure(QWidget):
         return hint
 
     def set_expanded(self, expanded):
-        if self.isVisible():
-            # A geometry mutation must expose live controls rather than animate
-            # underneath an older page/tab snapshot (also for keyboard changes).
-            from studio_artwork import PageTransition
-            ancestor = self.parentWidget()
-            while ancestor is not None:
-                for transition in ancestor.findChildren(PageTransition, options=Qt.FindDirectChildrenOnly):
-                    if transition.isVisible():
-                        transition.finish()
-                ancestor = ancestor.parentWidget()
         motion = self.isVisible() and QApplication.instance().property("animations") is not False
         motion = motion and (expanded or not self.reveal.isHidden())
         if self.isVisible() and (self._reveal_motion.state() != QVariantAnimation.Running or
@@ -965,6 +1008,7 @@ class Disclosure(QWidget):
                 area.follow_reveal(self)
         self._follow_expanded = expanded
         if motion:
+            pause_background(self)
             self.reveal.setProperty("clipPanelGlow", True)
             start = self.reveal.height() if self.reveal.isVisible() else 0
             if self._content_limits is None:
@@ -1008,36 +1052,63 @@ class Disclosure(QWidget):
         self.reveal.setVisible(expanded)
         self.reveal.setMinimumHeight(0)
         self.reveal.setMaximumHeight(16777215 if expanded else 0)
-        self._refresh_glow()
         self._schedule_visibility()
 
     def _advance_reveal(self, value):
-        self.reveal.setFixedHeight(max(0, round(value)))
-        self._refresh_glow()
+        height = max(0, round(value))
+        if self.reveal.minimumHeight() == self.reveal.maximumHeight() == height:
+            return
+        pause_background(self)
+        self.reveal.setFixedHeight(height)
         self._schedule_visibility()
 
     def _schedule_visibility(self):
-        if not self._visibility_pending:
+        if self.isVisible() and not self._visibility_pending:
             self._visibility_pending = True
+            # Propagate the height up to the scroll canvas in one turn.
+            # Otherwise every nested layout can paint a different intermediate
+            # geometry before the scrollbar even knows its new range.
+            if self._follow_area is not None:
+                canvas = self._follow_area.widget()
+                ancestor = self
+                while ancestor is not None and ancestor is not self._follow_area:
+                    layout = ancestor.layout()
+                    if layout is not None:
+                        layout.activate()
+                    if ancestor is canvas:
+                        break
+                    ancestor = ancestor.parentWidget()
             QTimer.singleShot(0, self, self._sync_visibility)
 
     def _sync_visibility(self):
         self._visibility_pending = False
         if self._follow_area is not None:
             self._follow_area.reveal_frame(self, self.button.isChecked())
+            if self._reveal_motion.state() == QVariantAnimation.Stopped:
+                self._release_follow()
+        if self.isVisible():
+            self._refresh_glow()
+
+    def _release_follow(self):
+        if self._follow_area is not None:
+            self._follow_area.finish_reveal(self)
+            self._follow_area = None
 
     def _refresh_glow(self):
-        if self._follow_area is not None:
-            self._follow_area.viewport().update()
+        # Layout and scroll-copy have both completed. Repaint the moving
+        # boundary and the halos of subsequent cards, including their margins.
         ancestor = self.parentWidget()
         while ancestor is not None:
             if isinstance(ancestor, GlowSurface):
-                ancestor.update()
+                top = self.mapTo(ancestor, self.button.geometry().bottomLeft()).y()
+                dirty = ancestor.rect()
+                dirty.setTop(max(0, top - 24))
+                ancestor.update(dirty)
                 break
             ancestor = ancestor.parentWidget()
 
     def hideEvent(self, event):
-        self._follow_area = None
+        self._release_follow()
         self._reveal_motion.stop()
         self._finish_reveal()
         super().hideEvent(event)
@@ -1095,7 +1166,7 @@ class ResponsiveColumns(QWidget):
 
 class MasterDetail(QWidget):
     """Resizable list/detail on desktop, explicit Back navigation on small windows."""
-    def __init__(self, first, second, threshold=760):
+    def __init__(self, first, second, threshold=760, *, back_tabs=None):
         super().__init__()
         self.first, self.second, self.threshold = first, second, threshold
         first.setMinimumWidth(0)
@@ -1111,9 +1182,15 @@ class MasterDetail(QWidget):
         self.detail = QWidget()
         detail = QVBoxLayout(self.detail)
         detail.setContentsMargins(0, 0, 0, 0)
-        self.back = QPushButton("← Назад к списку")
+        self.back = QPushButton("Назад к списку")
         self.back.clicked.connect(lambda: self._show_pane(0))
-        detail.addWidget(self.back)
+        self._back_tabs = back_tabs
+        if back_tabs is None:
+            detail.addWidget(self.back, 0, Qt.AlignLeft)
+        else:
+            back_tabs.setCornerWidget(self.back)
+            back_tabs.currentChanged.connect(self._sync_back)
+            self.stack.currentChanged.connect(self._sync_back)
         detail.addWidget(second, 1)
         self._layout.addWidget(self.splitter, 1)
         self._layout.addWidget(self.stack, 1)
@@ -1147,21 +1224,20 @@ class MasterDetail(QWidget):
             self.splitter.setSizes(self._wide_sizes)
             self.list_scroll.show()
             self.detail.show()
-        self.back.setVisible(small)
+        self._sync_back()
         self.stack.setVisible(small)
         self.splitter.setVisible(not small)
+
+    def _sync_back(self):
+        self.back.setVisible(self._small and (self._back_tabs is None or (
+            self._back_tabs.currentWidget() is self and self.stack.currentIndex() == 1)))
 
     def show_detail(self):
         if self._small:
             self._show_pane(1)
 
     def _show_pane(self, index):
-        if self.stack.currentIndex() == index:
-            return
-        if not hasattr(self, "_pane_transition"):
-            from studio_artwork import PageTransition
-            self._pane_transition = PageTransition(self.stack, kind="tabs")
-        self._pane_transition.change(lambda: self.stack.setCurrentIndex(index), 1 if index else -1)
+        self.stack.setCurrentIndex(index)
 
     def restore_sizes(self, sizes):
         self._wide_sizes = sizes

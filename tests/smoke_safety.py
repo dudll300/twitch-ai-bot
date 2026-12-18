@@ -32,8 +32,7 @@ def response(value):
 
 
 def refresh_page(page):
-    # A timer may already be reading the previous journal snapshot. Finish
-    # that read before requesting the snapshot containing our new event.
+    # Finish any earlier journal read before requesting the new verdict.
     wait_for(lambda: not page._loading)
     page.refresh()
     wait_for(lambda: not page._loading)
@@ -85,6 +84,7 @@ def main():
         # Applying security while the bot process is running is allowed.
         with patch.object(window.process, 'state', return_value=QProcess.Running):
             assert page.apply()
+        assert page.applied.version[:12] in window.testing_page.diagnostic.policy_label.text()
         assert not page.dirty
         assert page.store.snapshot().settings.allowed_domains == ('twitch.tv',)
         page.reset_button.click()
@@ -107,7 +107,9 @@ def main():
             return response({'allowed': True, 'reasons': []})
         with patch('urllib.request.urlopen', side_effect=http):
             diagnostic.ai_button.click()
+            assert diagnostic._timer.isActive()
             wait_for(lambda: not diagnostic._busy)
+            assert not diagnostic._timer.isActive()
         assert len(captured) == 1 and captured[0]['model'] == 'review/manual'
         assert json.loads(captured[0]['messages'][-1]['content'])['candidate'] == 'twitch.tv'
         assert not (root / 'message-history.sqlite3').exists()
@@ -120,7 +122,14 @@ def main():
             with patch('urllib.request.urlopen', side_effect=late):
                 diagnostic.ai_button.click()
                 wait_for(started.is_set)
+                with patch.object(diagnostic.store, 'snapshot', wraps=diagnostic.store.snapshot) as snapshots:
+                    QTest.qWait(240)
+                    snapshots.assert_not_called()
+                window._navigate(gui.PAGE_BEHAVIOR)
+                assert diagnostic._busy and diagnostic._timer.isActive()
+                window._navigate(gui.PAGE_TESTING)
                 window.testing_page.mode.setCurrentIndex(0)
+                assert not diagnostic._timer.isActive()
                 window.testing_page.mode.setCurrentIndex(1)
                 diagnostic.text.setPlainText('Новый запрос')
                 diagnostic.local_button.click()
@@ -130,23 +139,26 @@ def main():
                 assert diagnostic.result.text() == new_result
         finally:
             release.set()
-        # Finish any periodic query before asserting the explicit refresh of
-        # the records below; otherwise an older empty result can win the race.
-        page._timer.stop()
+        assert not page.session_refresh.isActive() and not page._poll.isActive()
         wait_for(lambda: not page._loading)
         journal = MessageHistory(root)
         record_id = journal.add('reward', 'rejected', question='Привет')
         journal.safety_event('reward', SafetyReview('error', '', ('review_unavailable',), ai_attempted=True, model='review/manual'), record_id=record_id)
-        refresh_page(page)
+        window._navigate(gui.PAGE_SAFETY)
+        wait_for(lambda: not page._loading)
         assert page.decisions.count() == 1
         assert 'Опасность ответа не установлена' in page.decisions.item(0).text()
         assert 'ошибка' in page.last_review.text()
         page.decisions.setCurrentRow(0)
+        item = page.decisions.currentItem()
+        refresh_page(page)
+        assert not page._poll.isActive() and page.decisions.currentItem() is item
         page.history_button.click()
         assert window.pages.currentIndex() == gui.PAGE_HISTORY
         assert window.history_page.kind.currentData() == 'reward'
         journal.safety_event('reward', SafetyReview('local_allowed', '@viewer Ответ'), record_id=record_id)
-        refresh_page(page)
+        window._navigate(gui.PAGE_SAFETY)
+        wait_for(lambda: not page._loading)
         assert 'Локальные проверки пройдены' in page.decisions.item(0).text()
         assert 'AI-оценка не выполнялась' in page.decisions.item(0).text()
         assert 'ошибка' in page.last_review.text()  # A local reward is not an AI-review success.
@@ -156,6 +168,12 @@ def main():
         assert 'Запрос генератора' in page.decisions.item(0).text()
         assert 'HTTP: выбор 1, генерация 0, проверка 0' in page.decisions.item(0).text()
         assert 'Попытка Twitch: нет' in page.decisions.item(0).text()
+        journal.safety_event('autonomous', SafetyReview('blocked', '', ('context_actor_mismatch',),
+            stage='context_review', ai_attempted=True, model='review/manual', http_attempts=(1, 1, 1), twitch_attempted=False))
+        refresh_page(page)
+        assert 'Проверка безопасности и смысла' in page.decisions.item(0).text()
+        assert 'Ответ не соответствует разговору' in page.decisions.item(0).text()
+        assert 'Найдено нарушение' not in page.decisions.item(0).text()
         window._test_prompt()
         assert window.pages.currentIndex() == gui.PAGE_TESTING and window.testing_page.mode.currentIndex() == 0
         # A damaged file remains visible and repairable without credentials.

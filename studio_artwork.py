@@ -1,8 +1,8 @@
 """Orbit's native, resolution independent page horizon and session heading."""
-from math import cos, sin, radians, floor, ceil, pi
+from math import cos, sin, radians, ceil, pi
 from random import Random
 from weakref import ref
-from PySide6.QtCore import Qt, QRectF, QRect, QVariantAnimation, QEasingCurve, QTimer, QPointF, QPoint, QEvent, QElapsedTimer, QObject
+from PySide6.QtCore import Qt, QRectF, QVariantAnimation, QTimer, QPointF, QPoint, QEvent, QElapsedTimer, QObject
 from PySide6.QtGui import QColor, QPainter, QPen, QRadialGradient, QLinearGradient, QPixmap, QRegion
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QVBoxLayout, QSizePolicy, QWidget
 from shiboken6 import isValid
@@ -27,23 +27,19 @@ class TransitionEvents(QObject):
         return owner._filter_event(watched, kind)
 
 
-class PageTransition(QWidget):
-    """A short composited transition, with crisp native text after completion."""
-    def __init__(self, parent, kind="page"):
+class CaptionTransition(QWidget):
+    """Fade only the two generations of caption text, over the live sky."""
+    def __init__(self, parent):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WA_OpaquePaintEvent, kind != "caption")
         self._old, self._new = QPixmap(), QPixmap()
-        self.kind, self.direction = kind, 1
-        self._layers = []
         self._caption_children = []
-        self._input_widgets = []
         self._capture_pending = False
-        self._capturing = False
         self._progress, self._generation = 1., 0
         self._motion = QVariantAnimation(self)
-        self._motion.setDuration(480 if kind == "page" else 220 if kind == "caption" else 360)
-        self._motion.setEasingCurve(QEasingCurve.Linear)
+        self._motion.setDuration(220)
+        self._motion.setStartValue(0.)
+        self._motion.setEndValue(1.)
         self._motion.valueChanged.connect(self._advance)
         self._motion.finished.connect(self.finish)
         self._events_filter = TransitionEvents(self)
@@ -54,113 +50,50 @@ class PageTransition(QWidget):
         self._progress = float(value)
         self.update()
 
-    def change(self, mutation, direction=1):
-        previous = self.snapshot() if self.parentWidget().isVisible() and enabled() else None
-        mutation()
-        if previous is not None:
-            self.start(previous, direction)
-
-    def start(self, previous, direction=1):
-        self.finish()
-        self.direction = direction
+    def start(self, previous):
         generation = self._generation
-        self._old = previous if self.kind == "caption" else self._opaque(previous)
+        self._old = previous
         self._capture_pending = True
         self._progress = 0.
-        self.setGeometry(self.parentWidget().rect())
-        if self.kind == "caption":
-            self._caption_children = [child for child in self.parentWidget().findChildren(QWidget)
-                                      if not child.isHidden() and child is not self]
-            for child in self._caption_children:
-                child.installEventFilter(self._events_filter)
-        else:
-            self._input_widgets = [child for child in self.parentWidget().findChildren(QWidget)
-                                   if child is not self and child.isVisibleTo(self.parentWidget())]
-            for child in self._input_widgets:
-                child.installEventFilter(self._events_filter)
-        # Keep the outgoing frame on screen while native layouts settle. Hiding
-        # it until the deferred capture can flash the destination for one frame.
+        parent = self.parentWidget()
+        self.setGeometry(parent.rect())
+        self._caption_children = [child for child in parent.findChildren(QWidget)
+                                  if not child.isHidden() and child is not self]
+        for child in self._caption_children:
+            child.installEventFilter(self._events_filter)
         self.raise_()
         self.show()
+
         def capture():
-            if generation != self._generation or not self.parentWidget().isVisible() or QApplication.instance().property("animations") is False:
+            if generation != self._generation:
                 return
-            self._capturing = True
+            if not self.parentWidget().isVisible() or not enabled():
+                self.finish()
+                return
+            # The incoming text has now wrapped to the final caption width.
             self.hide()
             for child in self._caption_children:
                 child.removeEventFilter(self._events_filter)
-            try:
-                incoming = self.snapshot()
-            finally:
-                for child in self._caption_children:
-                    child.installEventFilter(self._events_filter)
-                self._capturing = False
-                self._capture_pending = False
-            if generation != self._generation or not self.parentWidget().isVisible():
+            incoming = self.snapshot()
+            if generation != self._generation:
                 return
-            self._new = incoming if self.kind == "caption" else self._opaque(incoming)
-            self._collect_layers()
+            for child in self._caption_children:
+                child.installEventFilter(self._events_filter)
+            self._capture_pending = False
+            self._new = incoming
             self.setGeometry(self.parentWidget().rect())
-            self._progress = 0.
-            self.raise_()
             self.show()
-            self._motion.setStartValue(0.)
-            self._motion.setEndValue(1.)
             self._motion.start()
         QTimer.singleShot(0, self, capture)
 
     def snapshot(self):
         widget = self.parentWidget()
-        if self.kind != "caption":
-            if self.isVisible():
-                return self.grab()
-            return widget.grab()
-        # Render only the caption's children, leaving the moving sky visible.
         ratio = widget.devicePixelRatioF()
-        result = QPixmap(round(widget.width() * ratio), round(widget.height() * ratio))
+        result = QPixmap(ceil(widget.width() * ratio), ceil(widget.height() * ratio))
         result.setDevicePixelRatio(ratio)
         result.fill(Qt.transparent)
         painter = QPainter(result)
         widget.render(painter, QPoint(), QRegion(), QWidget.DrawChildren)
-        painter.end()
-        return result
-
-    def _collect_layers(self):
-        self._layers = []
-        if self.kind != "page":
-            return
-        parent = self.parentWidget()
-        candidates = []
-        for panel in parent.findChildren(QFrame, "card"):
-            if not panel.isVisibleTo(parent):
-                continue
-            ancestor = panel.parentWidget()
-            while ancestor is not None and ancestor is not parent and ancestor.objectName() != "card":
-                ancestor = ancestor.parentWidget()
-            if ancestor is not parent:
-                continue
-            visible = panel.visibleRegion().boundingRect()
-            if visible.isEmpty():
-                continue
-            origin = panel.mapTo(parent, visible.topLeft())
-            rect = QRect(origin, visible.size()).adjusted(-7, -7, 7, 7).intersected(parent.rect())
-            if rect.width() > 50 and rect.height() > 40:
-                candidates.append(rect)
-        ratio = self._new.devicePixelRatio()
-        for index, rect in enumerate(sorted(candidates, key=lambda r: (r.y() // 40, r.x()))[:6]):
-            pixels = QRect(round(rect.x() * ratio), round(rect.y() * ratio), round(rect.width() * ratio), round(rect.height() * ratio))
-            patch = self._new.copy(pixels)
-            patch.setDevicePixelRatio(ratio)
-            self._layers.append((QRectF(rect), patch, min(.25, index * .065)))
-
-    @staticmethod
-    def _opaque(snapshot):
-        result = QPixmap(snapshot.size())
-        result.setDevicePixelRatio(snapshot.devicePixelRatio())
-        c = PALETTES[QApplication.instance().property("studioTheme") or "dark"]
-        result.fill(QColor(c["bg"]))
-        painter = QPainter(result)
-        painter.drawPixmap(0, 0, snapshot)
         painter.end()
         return result
 
@@ -169,110 +102,44 @@ class PageTransition(QWidget):
         self._motion.stop()
         self._capture_pending = False
         self.hide()
-        for child in self._input_widgets:
-            try:
-                child.removeEventFilter(self._events_filter)
-            except RuntimeError:
-                pass  # An async list refresh may have removed a row widget.
-        self._input_widgets = []
         for child in self._caption_children:
             child.removeEventFilter(self._events_filter)
             child.update()
         self._caption_children = []
         self._old, self._new = QPixmap(), QPixmap()
-        self._layers = []
 
     def _filter_event(self, watched, kind):
-        if kind == QEvent.Paint and any(watched is child for child in self._caption_children):
-            # Keep native caption geometry and visibility intact while the
-            # transparent overlay paints the text over the live sky.
-            return True
-        if watched is self.parentWidget() and kind == QEvent.Resize and (self._capture_pending or self._capturing):
-            self.setGeometry(self.parentWidget().rect())
-            return False
-        if (watched is self.parentWidget() and (kind == QEvent.Hide or
-                (kind == QEvent.Resize and self.isVisible()))) or kind in (
-                QEvent.MouseButtonPress, QEvent.KeyPress, QEvent.Wheel, QEvent.TouchBegin):
+        if watched is not self.parentWidget():
+            return kind == QEvent.Paint
+        if kind == QEvent.Resize and self._capture_pending:
+            self.setGeometry(watched.rect())
+        elif kind == QEvent.Hide or (kind == QEvent.Resize and self.isVisible()):
             self.finish()
         return False
 
     def paintEvent(self, event):
         p = QPainter(self)
-        c = PALETTES[QApplication.instance().property("studioTheme") or "dark"]
-        if self.kind != "caption":
-            p.fillRect(self.rect(), QColor(c["bg"]))
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         progress = smooth(self._progress)
-        if self.kind == "tabs":
-            self._paint_replacement(p, progress)
-            return
-        if self.kind == "caption":
+        if self._progress < .4:
             p.setOpacity(1 - smooth(self._progress / .4))
-        p.drawPixmap(QPointF(0, -3 * progress if self.kind in ("page", "caption") else 0), self._old)
-        if self._layers:
-            background = QRegion(self.rect())
-            for rect, _, _ in self._layers:
-                background -= QRegion(rect.toRect())
-            p.save()
-            p.setClipRegion(background)
-            p.setOpacity(progress)
-            p.drawPixmap(0, 0, self._new)
-            p.restore()
-            for rect, patch, delay in self._layers:
-                local = smooth((self._progress - delay) / (1 - delay))
-                p.setOpacity(progress)
-                p.fillRect(rect, QColor(c["bg"]))
-                p.save()
-                p.setOpacity(local)
-                center = rect.center()
-                p.translate(center.x(), center.y() + 16 * (1 - local))
-                p.scale(.985 + .015 * local, .985 + .015 * local)
-                p.drawPixmap(QPointF(-rect.width() / 2, -rect.height() / 2), patch)
-                p.restore()
-        else:
-            p.setOpacity(smooth((self._progress - .4) / .6) if self.kind == "caption" else progress)
-            offset = QPointF(0, 0 if self.kind == "theme" else 6 * (1 - progress))
-            p.drawPixmap(offset, self._new)
+            p.drawPixmap(QPointF(0, -3 * progress), self._old)
+        elif not self._new.isNull():
+            p.setOpacity(smooth((self._progress - .4) / .6))
+            p.drawPixmap(QPointF(0, 6 * (1 - progress)), self._new)
 
-    def _paint_replacement(self, painter, progress):
-        """Replace stationary chrome through a soft edge, without doubled text.
 
-        Only the 24px seam blends; the rest is one opaque, unscaled native frame.
-        A small seam patch avoids allocating a full-size opacity mask each frame.
-        """
-        painter.drawPixmap(0, 0, self._old)
-        if self._new.isNull():
-            return
-        width, height, feather = self.width(), self.height(), 24
-        edge = (width + 2 * feather) * progress - feather
-        forward = self.direction >= 0
-        if not forward:
-            edge = width - edge
-        start, end = edge - feather / 2, edge + feather / 2
-        solid = QRectF(0, 0, max(0, start), height) if forward else QRectF(end, 0, max(0, width - end), height)
-        painter.save()
-        painter.setClipRect(solid, Qt.IntersectClip)
-        painter.drawPixmap(0, 0, self._new)
-        painter.restore()
-        left, right = max(0, floor(start)), min(width, ceil(end))
-        if right <= left:
-            return
-        ratio = self._new.devicePixelRatio()
-        crop = self._new.copy(QRect(round(left * ratio), 0, round((right - left) * ratio), self._new.height()))
-        # Native opaque captures can have no alpha plane. Masking them directly
-        # would multiply their RGB to black instead of exposing the old frame.
-        patch = QPixmap(crop.size())
-        patch.setDevicePixelRatio(ratio)
-        patch.fill(Qt.transparent)
-        mask = QLinearGradient(start - left, 0, end - left, 0)
-        mask.setColorAt(0, QColor(0, 0, 0, 255 if forward else 0))
-        mask.setColorAt(1, QColor(0, 0, 0, 0 if forward else 255))
-        blend = QPainter(patch)
-        blend.drawPixmap(0, 0, crop)
-        blend.setCompositionMode(QPainter.CompositionMode_DestinationIn)
-        blend.fillRect(QRectF(0, 0, right - left, height), mask)
-        blend.end()
-        painter.drawPixmap(QPointF(left, 0), patch)
+def _answers_caption(count):
+    value = abs(int(count))
+    if 11 <= value % 100 <= 14:
+        word = "ответов"
+    elif value % 10 == 1:
+        word = "ответ"
+    elif value % 10 in (2, 3, 4):
+        word = "ответа"
+    else:
+        word = "ответов"
+    return f"{word} за эфир"
 
 
 class OrbitHeader(QFrame):
@@ -283,7 +150,8 @@ class OrbitHeader(QFrame):
         self.description = description
         self.setObjectName("orbitHeader")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        self.setMinimumHeight(154)
+        self._short = False
+        self.setMinimumHeight(116)
         self._shift = 0.0
         self._parallax = QPointF()
         self._star_phase = 0.
@@ -296,8 +164,13 @@ class OrbitHeader(QFrame):
         self._star_window = None
         self._twinkle_timer = QTimer(self)
         self._twinkle_timer.setTimerType(Qt.PreciseTimer)
-        self._twinkle_timer.setInterval(16)
+        self._twinkle_timer.setInterval(42)
         self._twinkle_timer.timeout.connect(self._twinkle)
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.setInterval(100)
+        self._resume_timer.timeout.connect(self.sync_star_motion)
+        self._artwork_key = None
         self.setMouseTracking(True)
         self._motion = SpringMotion(self, 0., self._advance, frequency=20)
         self._pointer_motion = SpringMotion(self, (0, 0), self._advance_pointer, frequency=24)
@@ -307,23 +180,24 @@ class OrbitHeader(QFrame):
         self.caption = QWidget()
         copy = QVBoxLayout(self.caption)
         copy.setContentsMargins(0, 0, 0, 0)
-        copy.setSpacing(8)
-        self.eyebrow = label("СТУДИЯ / ЭФИР", "eyebrow")
+        copy.setSpacing(3)
+        self.eyebrow = label("TWITCH AI BOT  /  СТУДИЯ", "eyebrow")
         copy.addWidget(self.eyebrow)
         copy.addWidget(title)
         copy.addWidget(description)
         row.addWidget(self.caption, 1)
-        self.caption_transition = PageTransition(self.caption, kind="caption")
+        self.caption_transition = CaptionTransition(self.caption)
         self.stats = QFrame()
         metrics = QHBoxLayout(self.stats)
-        metrics.setContentsMargins(0, 30, 0, 0)
+        metrics.setContentsMargins(0, 0, 0, 0)
         metrics.setSpacing(28)
         self.answers, self.queue = label("0", "heroValue"), label("0", "heroValue")
-        for value, caption in ((self.answers, "ответов за эфир"), (self.queue, "в очереди")):
+        self.answers_caption = label(_answers_caption(0), "muted")
+        for value, caption in ((self.answers, self.answers_caption), (self.queue, label("в очереди", "muted"))):
             column = QVBoxLayout()
             column.setSpacing(2)
             column.addWidget(value)
-            column.addWidget(label(caption, "muted"))
+            column.addWidget(caption)
             metrics.addLayout(column)
         row.addWidget(self.stats, 0, Qt.AlignBottom)
         for child in self.findChildren(QWidget):
@@ -336,13 +210,14 @@ class OrbitHeader(QFrame):
         if description is not None:
             self.description.setText(description)
         self._stream = stream
-        self.eyebrow.setText("СТУДИЯ / " + title.upper())
         self.stats.setVisible(stream and self.width() >= 650)
         if previous is not None:
+            self.pause_background()
             self.caption_transition.start(previous)
 
     def update_state(self, state):
         self.answers.setText(str(state.answers))
+        self.answers_caption.setText(_answers_caption(state.answers))
         self.queue.setText(str(state.queue))
 
     def _advance(self, value):
@@ -357,22 +232,29 @@ class OrbitHeader(QFrame):
         self._pointer_motion.to((target.x(), target.y()) if enabled() else (0, 0))
 
     def reset_motion(self):
+        self._resume_timer.stop()
         self._motion.reset(0.)
         self._pointer_motion.reset((0, 0))
         self.sync_star_motion()
 
+    def pause_background(self):
+        if enabled() and self.isVisible() and not self.window().isMinimized():
+            self._twinkle_timer.stop()
+            self._resume_timer.start()
+
     def sync_star_motion(self):
-        enabled = QApplication.instance().property("animations") is not False
-        if enabled and self.isVisible() and not self.window().isMinimized():
+        if enabled() and self.isVisible() and not self.window().isMinimized():
+            if self._resume_timer.isActive():
+                return
             if not self._twinkle_timer.isActive():
                 self._star_clock.start()
                 self._twinkle_timer.start()
         else:
             self._twinkle_timer.stop()
-        self.update()
+            self._resume_timer.stop()
 
     def _twinkle(self):
-        self._star_phase += min(.1, self._star_clock.restart() / 1000)
+        self._star_phase += self._star_clock.restart() / 1000
         self.update(self.rect().adjusted(0, 0, 0, -1))
 
     @staticmethod
@@ -401,6 +283,7 @@ class OrbitHeader(QFrame):
 
     def hideEvent(self, event):
         self._twinkle_timer.stop()
+        self._resume_timer.stop()
         self._motion.reset(0.)
         self._pointer_motion.reset((0, 0))
         super().hideEvent(event)
@@ -428,20 +311,86 @@ class OrbitHeader(QFrame):
         self._move_pointer(QPointF())
         super().leaveEvent(event)
 
+    def set_short(self, short):
+        self._short = short
+        compact = short or self.width() < 900
+        self.eyebrow.setVisible(not compact)
+        self.layout().setContentsMargins(14, 4 if compact else 8, 14, 10 if compact else 16)
+        self.setMinimumHeight(80 if compact else 116)
+
     def resizeEvent(self, event):
         self.stats.setVisible(self._stream and self.width() >= 650)
-        compact = event.size().width() < 900
-        self.eyebrow.setVisible(not compact)
-        self.layout().setContentsMargins(14, 4 if compact else 16, 14, 10 if compact else 24)
-        self.setMinimumHeight(92 if compact else 154)
+        self.set_short(self._short)
         super().resizeEvent(event)
+
+    def _cache_artwork(self, theme):
+        ratio, stats = self.devicePixelRatioF(), self.stats.isVisible()
+        key = self.size(), theme, ratio, stats
+        if key == self._artwork_key:
+            return
+
+        def layer(width, height):
+            pixmap = QPixmap(ceil(width * ratio), ceil(height * ratio))
+            pixmap.setDevicePixelRatio(ratio)
+            pixmap.fill(Qt.transparent)
+            return pixmap
+
+        width, colors = self.width(), PALETTES[theme]
+        # Cache the body in its own coordinates. Drift, hover and the
+        # translucent pulse are composited independently at paint time.
+        self._planet = layer(620, 330)
+        p = QPainter(self._planet)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate(310, 165)
+        p.scale(310, 165)
+        gradient = QRadialGradient(0, .2, 1.12)
+        stops = ((0, "#02050B" if theme == "dark" else "#F7FAFF"),
+                 (.47, "#02050B" if theme == "dark" else "#F7FAFF"),
+                 (.59, "#102B56" if theme == "dark" else "#D7E8FF"),
+                 (.68, "#3565B0" if theme == "dark" else "#A0C1F3"),
+                 (.71, "#ABD7FF" if theme == "dark" else "#6E9BD7"),
+                 (.73, "#0C55D4" if theme == "dark" else "#9CBCE9"),
+                 (.88, colors["bg"]))
+        for position, color in stops:
+            gradient.setColorAt(position, QColor(color))
+        p.setPen(Qt.NoPen)
+        p.setBrush(gradient)
+        p.drawEllipse(QRectF(-1, -1, 2, 2))
+        p.end()
+
+        self._foreground = layer(width, self.height())
+        p = QPainter(self._foreground)
+        p.setRenderHint(QPainter.Antialiasing)
+        # Fade the artwork behind page copy instead of tinting its text.
+        fade = QLinearGradient(0, 0, width, 0)
+        opaque = QColor(colors["bg"])
+        transparent = QColor(opaque)
+        transparent.setAlpha(0)
+        fade.setColorAt(0, opaque)
+        fade.setColorAt(.42, opaque)
+        if stats:
+            shade = QColor(opaque)
+            shade.setAlpha(180)
+            fade.setColorAt(.62, transparent)
+            fade.setColorAt(.8, shade)
+        else:
+            fade.setColorAt(.8, transparent)
+        p.setOpacity(1)
+        p.setPen(Qt.NoPen)
+        p.setBrush(fade)
+        p.drawRect(self.rect())
+        p.setPen(QPen(QColor(colors["border"]), 1))
+        p.drawLine(14, self.height() - 1, width - 14, self.height() - 1)
+        p.end()
+        self._artwork_key = key
 
     def paintEvent(self, event):
         super().paintEvent(event)
         theme = QApplication.instance().property("studioTheme") or "dark"
         colors = PALETTES[theme]
+        self._cache_artwork(theme)
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
         p.setClipRect(self.rect())
         # Paint the gradient in ellipse coordinates: a circular radial gradient
         # in window coordinates previously hid almost the entire illuminated rim.
@@ -468,19 +417,8 @@ class OrbitHeader(QFrame):
         p.setPen(Qt.NoPen)
         p.setBrush(halo)
         p.drawEllipse(QRectF(-1.55, -1.55, 3.1, 3.1))
-        gradient = QRadialGradient(0, .2, 1.12)
-        stops = ((0, "#02050B" if theme == "dark" else "#F7FAFF"),
-                 (.47, "#02050B" if theme == "dark" else "#F7FAFF"),
-                 (.59, "#102B56" if theme == "dark" else "#D7E8FF"),
-                 (.68, "#3565B0" if theme == "dark" else "#A0C1F3"),
-                 (.71, "#ABD7FF" if theme == "dark" else "#6E9BD7"),
-                 (.73, "#0C55D4" if theme == "dark" else "#9CBCE9"),
-                 (.88, colors["bg"]))
-        for position, color in stops:
-            gradient.setColorAt(position, QColor(color))
         p.setOpacity(.95 if width >= 800 else .6)
-        p.setBrush(gradient)
-        p.drawEllipse(QRectF(-1, -1, 2, 2))
+        p.drawPixmap(QRectF(-1, -1, 2, 2), self._planet, QRectF(self._planet.rect()))
         # The crescent itself emits light as well; its pulse is independent of
         # the satellite and mouse hover, and never changes caption geometry.
         emission = QRadialGradient(0, .2, 1.12)
@@ -531,18 +469,8 @@ class OrbitHeader(QFrame):
         p.setBrush(QColor(colors["accent"]))
         p.drawEllipse(satellite, 3, 3)
         p.restore()
-        # Fade the artwork behind page copy instead of tinting its text.
-        fade = QLinearGradient(0, 0, width, 0)
-        opaque = QColor(colors["bg"])
-        transparent = QColor(opaque)
-        transparent.setAlpha(0)
-        fade.setColorAt(0, opaque)
-        fade.setColorAt(.42, opaque)
-        fade.setColorAt(.8, transparent)
-        p.setOpacity(1)
+        p.drawPixmap(0, 0, self._foreground)
         p.setPen(Qt.NoPen)
-        p.setBrush(fade)
-        p.drawRect(self.rect())
         # Randomized once, stable through navigation and resize. Independent
         # sizes, phases and periods keep the sky irregular across the full header.
         for horizontal, vertical, radius, phase, rate, brightness, sparkle in self._stars:
@@ -559,5 +487,3 @@ class OrbitHeader(QFrame):
                 p.drawLine(QPointF(x - 3, y), QPointF(x + 3, y))
                 p.drawLine(QPointF(x, y - 3), QPointF(x, y + 3))
                 p.setPen(Qt.NoPen)
-        p.setPen(QPen(QColor(colors["border"]), 1))
-        p.drawLine(14, self.height() - 1, width - 14, self.height() - 1)

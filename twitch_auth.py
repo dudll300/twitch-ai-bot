@@ -134,10 +134,13 @@ def authorize_device(client_id: str, scopes: set[str], expected_login: str) -> d
     scope_text = " ".join(sorted(scopes))
     device = post_form("/device", {"client_id": client_id, "scopes": scope_text})
     uri = device["verification_uri"]
-    emit_ui("auth", state="required", account=expected_login, role="broadcaster" if scopes == REDEMPTION_SCOPES else "bot", url=uri, code=device["user_code"], expires_in=int(device.get("expires_in", 1800)))
+    displayed = emit_ui("auth", state="required", account=expected_login,
+                        role="broadcaster" if scopes == REDEMPTION_SCOPES else "bot",
+                        url=uri, code=device["user_code"], expires_in=int(device.get("expires_in", 1800)))
     print(f"Откройте ссылку и войдите в Twitch под аккаунтом {expected_login}:", flush=True)
     print(uri, flush=True)
-    print("Код: " + device["user_code"], flush=True)
+    if not displayed:
+        print("Код: " + device["user_code"], flush=True)
     webbrowser.open(uri)
     interval = max(5, int(device.get("interval", 5)))
     deadline = time.monotonic() + int(device.get("expires_in", 1800))

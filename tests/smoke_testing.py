@@ -45,6 +45,8 @@ def main():
         (root / ".env").write_text(env_content({"AI_BASE_URL": "https://ai.starimg.ru/v1",
                                                "AI_API_KEY": "saved-secret-key"}), encoding="utf-8")
         (root / "prompt.txt").write_text("Старый общий промпт", encoding="utf-8")
+        (root / "local-context.json").write_text(json.dumps({
+            "version": 1, "settings": {"enabled": True}, "cards": []}), encoding="utf-8")
         (root / "profiles.json").write_text(json.dumps({"version": 1, "profiles": [
             {"login": "viewer", "user_id": "123", "prompt": "Старая личная инструкция", "enabled": True},
             {"login": "lopotik", "user_id": "456", "prompt": "Старый промпт Лопотика", "enabled": True}]}), encoding="utf-8")
@@ -64,6 +66,16 @@ def main():
         app.processEvents()
         assert page.models.minimumHeight() >= 180
         assert not page.catalog_disclosure.button.isChecked()
+        assert not page.scene_disclosure.button.isChecked()
+        assert page.use_knowledge.isChecked()
+        page.scene_disclosure.button.setChecked(True)
+        page.scenario.setCurrentIndex(1)
+        assert "Бот:" in page.recent_context.toPlainText()
+        knowledge = window.local_context_page
+        knowledge.add_card()
+        knowledge.name.setText("Босса")
+        knowledge.meaning.setPlainText("Черновое пояснение о противнике")
+        assert knowledge.dirty
         assert page.models.width() > page.width() * 0.75
         assert "Владелец канала" in page.sender.itemText(page.sender.findData("owner"))
         assert not window.channel.text() and not window.bot_name.text() and not window.client_id.text()
@@ -89,9 +101,16 @@ def main():
             return response({"data": [{"id": "exact/a"}, {"id": "exact/b"},
                                       {"id": "not-allowed", "available": False}, {"id": "extra/c"}]})
         with patch.object(testing.urllib.request, "urlopen", side_effect=catalog):
+            assert not page._timer.isActive()
             page.refresh_button.click()
+            assert page._timer.isActive()
             assert page._catalog_busy and not page.run_button.isEnabled()
             wait_for(lambda: not page._catalog_busy)
+            assert not page._timer.isActive()
+            first = page.models.item(0)
+            page.refresh_button.click()
+            wait_for(lambda: not page._catalog_busy)
+            assert page.models.item(0) is first
         assert page.models.count() == 4
         denied = next(page.models.item(i) for i in range(4) if page.models.item(i).data(Qt.UserRole) == "not-allowed")
         assert "недоступна" in denied.text()
@@ -133,6 +152,14 @@ def main():
                 page.run_button.click()
                 wait_for(lambda: len(captured) == 2)
                 assert page._testing_busy and not page.run_button.isEnabled()
+                assert not page.recent_context.isEnabled() and not page.use_knowledge.isEnabled()
+                assert "напрямую: Босса" in page.context.text()
+                assert "Синтетический диалог" in page.context.text()
+                assert "Черновое пояснение о противнике" in str(captured[0]["messages"])
+                assert captured[0]["messages"][-2]["role"] == "assistant"
+                window._navigate(gui.PAGE_BEHAVIOR)
+                assert page._timer.isActive() and page._testing_busy
+                window._navigate(gui.PAGE_TESTING)
                 assert not page.reset_button.isEnabled()
                 page.reset_selection()
                 assert page.selected_models() == ["exact/a", "exact/b"]
@@ -148,6 +175,7 @@ def main():
                 assert messages[-1]["content"].endswith("Один вопрос для обеих моделей")
                 release.set()
                 wait_for(lambda: not page._testing_busy)
+                assert not page._timer.isActive()
                 start.assert_not_called()
                 save.assert_not_called()
             finally:
@@ -158,6 +186,17 @@ def main():
         assert "entered-secret-key" not in " ".join(w.toPlainText() for w in page._result_widgets.values())
         assert "не учитывалась" in page.context.text()
         assert window.log.toPlainText() == ""
+        page.use_knowledge.setChecked(False)
+        with patch.object(ai_client.urllib.request, "urlopen", side_effect=lambda *args, **kwargs: response(
+                {"choices": [{"message": {"content": "Без карточек"}}]})):
+            page.run_button.click()
+            wait_for(lambda: not page._testing_busy)
+        assert "Знания канала: не применены" in page.context.text()
+        assert "Синтетический диалог" in page.context.text()
+        page.scenario.setCurrentIndex(0)
+        assert not page.recent_context.toPlainText()
+        page.use_knowledge.setChecked(True)
+        page.scene_disclosure.button.setChecked(False)
         assert not window.api_key.text() == ""
         assert before == {path.name: path.read_bytes() for path in root.iterdir() if path.name != "ui-state.json"}
 
@@ -265,6 +304,7 @@ def main():
             page.refresh_button.click()
             wait_for(lambda: not page._catalog_busy)
         assert "таймаут" in page.catalog_status.text()
+        assert not page._timer.isActive()
         assert page.manual.isEnabled()
         page.manual.setText("manual/exact-id")
         page.add_button.click()

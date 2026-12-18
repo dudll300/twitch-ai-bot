@@ -74,7 +74,8 @@ def load_memory(path: Path) -> dict:
 def viewer_for(memory: dict, login: str, user_id: str) -> dict | None:
     viewer = next((card for card in memory["viewers"] if user_id and card["user_id"] == user_id), None)
     if viewer is None:
-        viewer = next((card for card in memory["viewers"] if not card["user_id"] and card["login"] == login), None)
+        normalized = login.casefold()
+        viewer = next((card for card in memory["viewers"] if not card["user_id"] and card["login"] == normalized), None)
     return viewer
 
 

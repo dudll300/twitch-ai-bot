@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from configuration import (AI_MODEL, DEFAULTS, FIRST_RUN_FALLBACK_MODELS, FIELDS, read_config, normalize,
-                           invalidate_tokens, env_content)
+                           invalidate_tokens, env_content, saved_provider_key)
 from paths import data_dir
 
 
@@ -32,6 +32,8 @@ def setup(path: Path, force: bool = False) -> None:
     values = dict(previous)
     for name, label in FIELDS:
         old = previous.get(name, DEFAULTS.get(name, ""))
+        if name == 'AI_API_KEY':
+            old = saved_provider_key(previous, values['AI_BASE_URL'])
         if name == "AI_FALLBACK_MODELS" and first_run:
             old = FIRST_RUN_FALLBACK_MODELS
         while True:

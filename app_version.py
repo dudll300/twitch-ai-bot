@@ -1,6 +1,7 @@
 """Safe startup provenance, also usable without Git and in a frozen EXE."""
 
 from datetime import datetime, timezone
+from functools import cache
 import json
 from pathlib import Path
 import re
@@ -8,7 +9,11 @@ import subprocess
 import sys
 
 
-VERSION = "2026.10.20"
+VERSION = "0.9.1"
+
+
+def app_title():
+    return f"Twitch AI Bot v{VERSION}" if VERSION.startswith("0.") else "Twitch AI Bot"
 
 
 def build_id():
@@ -21,6 +26,12 @@ def build_id():
         pass
     if getattr(sys, "frozen", False):
         return "packaged-unknown"
+    return _git_build_id(root)
+
+
+@cache
+def _git_build_id(root):
+    """Keep the worker's startup revision across history sessions."""
     try:
         result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
                                 text=True, timeout=2, check=False,

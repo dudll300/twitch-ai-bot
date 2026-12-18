@@ -1,7 +1,8 @@
 """Semantic theme tokens for the Windows studio and native Qt controls."""
 from PySide6.QtGui import QColor, QPalette, QFont, QFontDatabase
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QObject, QEvent
 from PySide6.QtWidgets import QWidget
+from shiboken6 import isValid
 from paths import resource_path
 from functools import lru_cache
 
@@ -40,9 +41,9 @@ QFrame#sidebar {{ background: {surface}; border-right: 1px solid {border}; }}
 QFrame#topbar {{ background: {surface}; border-bottom: 1px solid {border}; }}
 QFrame#card, QFrame#inspectorCard, QFrame#questionCard {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {panelTop},stop:.55 {surface},stop:1 {panelBottom}); border: 1px solid {border}; border-radius: 16px; }}
 QFrame#footer {{ background: {surface}; border-top: 1px solid {border}; }}
-QFrame#sidebarProfile, QFrame#activityStats {{ background: {raised}; border: 1px solid {border}; border-radius: 12px; }}
+QFrame#activityStats {{ background: {raised}; border: 1px solid {border}; border-radius: 12px; }}
 QLabel {{ background: transparent; border: none; }}
-QLabel[role="title"] {{ font-size: 40px; font-weight: 700; }}
+QLabel[role="title"] {{ font-size: 32px; font-weight: 700; }}
 QLabel[role="section"] {{ font-size: 17px; font-weight: 700; }}
 QLabel[role="emptyTitle"] {{ font-size: 26px; font-weight: 700; }}
 QLabel[role="emptyCopy"] {{ font-size: 15px; font-weight: 600; color: {muted}; }}
@@ -146,6 +147,39 @@ def load_fonts(app):
     app.setFont(font)
 
 
+class _ThemeRefresh(QObject):
+    """Rebuild cached palette brushes in parent order, before the next paint."""
+    def refresh(self, widget):
+        # A style callback can delete another widget in a snapshot of children.
+        if not isValid(widget):
+            return
+        if widget.isHidden():
+            # Only watch the root of a hidden branch. Qt sends Show after
+            # layout and before the first paint, even for nested native tabs.
+            widget.installEventFilter(self)
+            return
+        widget.removeEventFilter(self)
+        if widget.testAttribute(Qt.WA_WState_Polished):
+            style = widget.style()
+            style.unpolish(widget)
+            if not isValid(widget):
+                return
+            style.polish(widget)
+            if not isValid(widget):
+                return
+            QWidget.update(widget)  # Item views overload update(index).
+        for child in widget.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+            self.refresh(child)
+
+    def eventFilter(self, watched, event):
+        kind = QEvent.type(event)
+        if kind == QEvent.Destroy and isValid(watched):
+            watched.removeEventFilter(self)
+        elif kind == QEvent.Show:
+            self.refresh(watched)
+        return False
+
+
 def apply_theme(app, theme):
     load_fonts(app)
     p = PALETTES[theme]
@@ -170,21 +204,11 @@ def apply_theme(app, theme):
     if app.styleSheet() != STYLE:
         app.setStyleSheet(STYLE)
     else:
-        # Qt caches palette() brushes at polish time. Refresh them in parent
-        # order without rebuilding the application's entire selector tree.
-        def depth(widget):
-            level = 0
-            parent = widget.parentWidget()
-            while parent is not None:
-                level += 1
-                parent = parent.parentWidget()
-            return level
-        for widget in sorted(app.allWidgets(), key=depth):
-            if widget.testAttribute(Qt.WA_WState_Polished):
-                widget.style().unpolish(widget)
-                widget.style().polish(widget)
-                # Item views overload update(index); call QWidget's overload.
-                QWidget.update(widget)
+        if not hasattr(app, "_studio_theme_refresh"):
+            app._studio_theme_refresh = _ThemeRefresh(app)
+        for window in app.topLevelWidgets():
+            if isValid(window) and window.parentWidget() is None:
+                app._studio_theme_refresh.refresh(window)
 
 
 STYLE = stylesheet()

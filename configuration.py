@@ -90,12 +90,27 @@ def normalize(name: str, value: str) -> str:
     elif name == "AI_BASE_URL":
         value = value.rstrip("/").removesuffix("/chat/completions")
         parsed = urlparse(value)
-        if (parsed.scheme != "https" or not parsed.hostname or parsed.query or parsed.fragment
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.port == 0 or parsed.query or parsed.fragment
                 or parsed.username or parsed.password or any(char.isspace() for char in value)):
             raise ValueError("Адрес AI API (Base URL) должен начинаться с https:// и не содержать логин, пароль, параметры или пробелы.")
     elif name == "TWITCH_REWARD_TITLE" and len(value) > 45:
         raise ValueError("Название награды должно содержать не более 45 символов.")
     return value
+
+
+def saved_provider_key(previous, base_url):
+    def origin(url):
+        parsed = urlparse(normalize('AI_BASE_URL', url))
+        return parsed.scheme, parsed.hostname, parsed.port or 443
+
+    key = previous.get('AI_API_KEY', '')
+    if key:
+        try:
+            if origin(previous.get('AI_BASE_URL', DEFAULTS['AI_BASE_URL'])) == origin(base_url):
+                return key
+        except ValueError:
+            pass
+    return ''
 
 
 def invalidate_tokens(root: Path, previous: dict[str, str], values: dict[str, str]) -> None:

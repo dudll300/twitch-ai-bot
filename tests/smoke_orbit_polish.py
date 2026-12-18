@@ -1,4 +1,5 @@
 """Native regressions from the Orbit visual review; temporary data, no APIs."""
+import gc
 import os
 from pathlib import Path
 import sys
@@ -11,10 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtCore import Qt, QSize, QPoint, QPointF, QEvent, QAbstractAnimation
 from PySide6.QtGui import QColor, QPalette, QMouseEvent, QEnterEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSpinBox, QStyleOptionComboBox
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSpinBox, QStyleOptionComboBox, QWidget, QListWidget
+from shiboken6 import isValid
 
 import gui
-from studio_theme import PALETTES
+from studio_theme import PALETTES, apply_theme
+from studio_rows import RowSelectionMotion
 from studio_controls import NumberInput, OrbitScrollArea
 from ui_widgets import NoWheelComboBox, MasterDetail, card
 
@@ -24,9 +27,38 @@ def near(actual, expected):
     return max(abs(a - b) for a, b in zip(actual.getRgb()[:3], target.getRgb()[:3])) < 5
 
 
+def check_theme_and_row_lifetime(app):
+    host = QWidget()
+    host.show()
+    for iteration, theme in enumerate(("light", "dark") * 3):
+        branch = QWidget(host)
+        branch.hide()
+        view = QListWidget(branch)
+        selection = RowSelectionMotion(view)
+        view.addItems(["First", "Second"])
+        view.setCurrentRow(0)
+        for choice in (theme, "light" if theme == "dark" else "dark", theme):
+            apply_theme(app, choice)
+        if iteration % 3:
+            branch.show()
+            assert view.palette().color(QPalette.Text).name() == PALETTES[theme]["text"].lower()
+            view.resize(310, 120)  # Queue selection work just before deletion.
+        branch.deleteLater()
+        app.sendPostedEvents(None, QEvent.DeferredDelete)
+        assert not isValid(branch) and not isValid(selection)
+        # A previous sibling can disappear while walking a snapshot of children.
+        app._studio_theme_refresh.refresh(branch)
+    host.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    app.processEvents()
+    gc.collect()
+
+
 def main():
     app = QApplication([])
     app.setStyle("Fusion")
+    apply_theme(app, "dark")
+    check_theme_and_row_lifetime(app)
     timings = []
     popup_count = 0
     with tempfile.TemporaryDirectory() as directory:
@@ -116,21 +148,43 @@ def main():
                             context.knowledge_tabs.setCurrentIndex(tab)
                             app.processEvents()
                             heights.append(context.system_card.height())
+                            assert all(not area.isAncestorOf(context.knowledge_tabs) for area in context.findChildren(OrbitScrollArea))
+                            if tab == 0 and size.width() == 1240:
+                                assert not context.stack.currentWidget().verticalScrollBar().maximum(), "Hidden editor stretches empty state"
                         assert max(heights) - min(heights) <= 2, heights
                         assert max(heights) < 115, heights
             assert popup_count >= 20
-            # Rounding the native popup must retain keyboard selection.
-            combo = NoWheelComboBox()
-            combo.addItems(["First", "Second", "Third"])
-            combo.show()
-            combo.showPopup()
+            # Rounding the native popup must retain keyboard selection and lifecycle safety
+            # across visible/hidden combos, live resizes, theme changes and deletion.
+            for iteration in range(24):
+                combo = NoWheelComboBox()
+                combo.addItems(["First", "Second", "Third"])
+                if iteration % 2 == 0:
+                    combo.show()
+                combo.showPopup()
+                app.processEvents()
+                popup = combo.view().window()
+                assert not popup.mask().contains(QPoint(0, 0)), "Square popup underlay"
+                assert popup.mask().contains(popup.rect().center())
+                if iteration % 3 == 0:
+                    popup.resize(popup.width() + 24, popup.height() + 12)
+                    app.processEvents()
+                    assert not popup.mask().contains(QPoint(0, 0))
+                if iteration % 4 == 0:
+                    QTest.keyClick(combo.view(), Qt.Key_End)
+                    QTest.keyClick(combo.view(), Qt.Key_Return)
+                    assert combo.currentIndex() == 2
+                elif iteration % 4 == 1:
+                    QTest.keyClick(combo.view(), Qt.Key_Escape)
+                else:
+                    combo.hidePopup()
+                app.processEvents()
+                assert not combo.view().window().isVisible()
+                combo.close()
+                combo.deleteLater()
+            app.sendPostedEvents(None, QEvent.DeferredDelete)
             app.processEvents()
-            QTest.keyClick(combo.view(), Qt.Key_End)
-            QTest.keyClick(combo.view(), Qt.Key_Return)
-            assert combo.currentIndex() == 2
-            assert not combo.view().window().isVisible()
-            combo.close()
-            combo.deleteLater()
+            gc.collect()
             # The shared card must actually paint a gradient in both themes.
             panel, _ = card()
             panel.resize(300, 160)
