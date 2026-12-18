@@ -29,6 +29,23 @@ class StorageTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_build_lookup_precedes_opening_the_history_database(self):
+        def lookup():
+            self.assertFalse(self.store.path.exists())
+            return "abcdef0"
+
+        with patch("app_version.build_id", side_effect=lookup) as build:
+            self.assertIsNotNone(self.store.add("reward", "generating"))
+            build.assert_called_once()
+
+    def test_failed_first_write_rolls_back_schema_and_retries(self):
+        self.assertIsNone(self.store.add("reward", "generated", context={"bad": float("nan")}))
+        with closing(sqlite3.connect(self.store.path)) as conn:
+            self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
+        self.assertEqual(self.store.page(), {"rows": [], "more": False})
+        self.assertIsNotNone(self.store.add("reward", "generating"))
+        self.assertEqual(len(self.store.page()["rows"]), 1)
+
     def test_redemption_legacy_read_is_read_only_until_first_write(self):
         record = self.store.add("reward", "error", question="Старый вопрос")
         with closing(sqlite3.connect(self.store.path)) as conn:

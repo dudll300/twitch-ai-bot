@@ -103,16 +103,16 @@ class MessageHistory:
         with self._lock:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self._commit_id is None:
+                    self._commit_id = app_version.build_id()
                 with closing(sqlite3.connect(self.path, timeout=2)) as connection:
                     connection.row_factory = sqlite3.Row
                     connection.execute("PRAGMA synchronous=FULL")
                     if not self._ready:
                         connection.execute("PRAGMA journal_mode=WAL")
-                        connection.executescript(SCHEMA)
-                        if self._commit_id is None:
-                            self._commit_id = app_version.build_id()
-                        # Serialize the schema check with other first writers.
-                        connection.execute("BEGIN IMMEDIATE")
+                        # executescript commits any pending transaction first. Start
+                        # inside the script so DDL, migrations and data commit once.
+                        connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
                         if not self._has_redemption_id(connection):
                             connection.execute("ALTER TABLE records ADD COLUMN redemption_id TEXT NOT NULL DEFAULT ''")
                         columns = {row[1] for row in connection.execute('PRAGMA table_info(safety_events)')}
@@ -276,6 +276,9 @@ class MessageHistory:
                 connection.row_factory = sqlite3.Row
                 if cancel is not None:
                     connection.set_progress_handler(lambda: int(cancel.is_set()), 1000)
+                # A rolled-back first write can leave an empty SQLite file.
+                if not connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                    return operation(None)
                 return operation(connection)
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             raise HistoryReadError("Не удалось прочитать историю. Проверьте папку с данными; исходный файл сохранён.") from exc
