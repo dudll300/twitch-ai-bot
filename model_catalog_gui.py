@@ -4,6 +4,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 
 from PySide6.QtCore import QTimer, Qt, Signal, QEvent
+from shiboken6 import isValid
 from PySide6.QtWidgets import QComboBox, QPushButton, QVBoxLayout, QWidget, QCompleter, QHBoxLayout, QLineEdit
 
 from configuration import AI_FALLBACK_MODELS, normalize
@@ -167,7 +168,12 @@ class CheckedModelCombo(NoWheelComboBox):
     def __init__(self):
         super().__init__()
         self._selected, self._syncing = [], False
+        self._popup_changing = False
+        self._popup_view = self.view()
+        self._popup_viewport = self._popup_view.viewport()
+        self._editor = None
         self.setEditable(True)
+        self._editor = self.lineEdit()
         self.setInsertPolicy(QComboBox.NoInsert)
         self.setCompleter(None)
         self.lineEdit().setReadOnly(True)
@@ -177,7 +183,7 @@ class CheckedModelCombo(NoWheelComboBox):
         self.setItemDelegate(ModelChoiceDelegate(self))
         self.model().itemChanged.connect(self._changed)
         self.currentIndexChanged.connect(self._caption)
-        for widget in (self.view(), self.view().viewport(), self.lineEdit()):
+        for widget in (self._popup_view, self._popup_viewport, self._editor):
             widget.installEventFilter(self)
 
     def replace_models(self, models, selected):
@@ -235,22 +241,32 @@ class CheckedModelCombo(NoWheelComboBox):
             item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked else Qt.Checked)
 
     def eventFilter(self, watched, event):
-        if watched is self.lineEdit() and event.type() == QEvent.MouseButtonPress:
-            self.showPopup()
+        kind = QEvent.type(event)
+        if kind not in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.KeyPress):
+            return super().eventFilter(watched, event)
+        view = self._popup_view
+        if not isValid(view) or not isValid(watched):
+            return False
+        if watched is self._editor and kind == QEvent.MouseButtonPress:
+            if not self._popup_changing and not view.isVisible():
+                self.showPopup()
             return True
-        if watched is self.view().viewport() and event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-            self._pressed_row = self.view().indexAt(event.position().toPoint()).row()
-        if watched is self.view().viewport() and event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-            index = self.view().indexAt(event.position().toPoint())
-            if index.row() == self._pressed_row:
-                self._toggle(index)
-            self._pressed_row = None
-            return True
-        if watched in (self.view(), self.view().viewport()) and event.type() == QEvent.KeyPress:
-            if event.key() == Qt.Key_Space:
-                self._toggle(self.view().currentIndex())
+        if watched is self._popup_viewport and kind in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            if event.button() == Qt.LeftButton:
+                index = view.indexAt(event.position().toPoint())
+                if kind == QEvent.MouseButtonPress:
+                    self._pressed_row = index.row()
+                else:
+                    pressed, self._pressed_row = self._pressed_row, None
+                    if index.isValid() and index.row() == pressed:
+                        self._toggle(index)
+                    return True
+        if kind == QEvent.KeyPress and (watched is view or watched is self._popup_viewport):
+            key = event.key()
+            if key == Qt.Key_Space:
+                self._toggle(view.currentIndex())
                 return True
-            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape):
                 self.hidePopup()
                 return True
         return super().eventFilter(watched, event)
@@ -262,10 +278,26 @@ class CheckedModelCombo(NoWheelComboBox):
         else:
             super().keyPressEvent(event)
 
+    def showPopup(self):
+        if self._popup_changing:
+            return
+        self._popup_changing = True
+        try:
+            super().showPopup()
+        finally:
+            self._popup_changing = False
+
     def hidePopup(self):
-        super().hidePopup()
+        if self._popup_changing:
+            return
+        self._popup_changing = True
         self._pressed_row = None
-        self._caption()
+        try:
+            super().hidePopup()
+            if isValid(self) and isValid(self._editor):
+                self._caption()
+        finally:
+            self._popup_changing = False
 
 
 class FallbackModelControl(QWidget):

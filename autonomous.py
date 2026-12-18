@@ -198,12 +198,13 @@ class ChatBuffer:
             self.fragments.clear()
         return removed
 
-    def fresh(self, now, settings):
-        while self.messages and now - self.messages[0]["time"] > settings.freshness_seconds:
-            self.messages.popleft()
-        while len(self.messages) > settings.context_count:
-            self.messages.popleft()
-        return list(self.messages)
+    def fresh(self, now, settings, *, prune=True):
+        messages = self.messages if prune else self.messages.copy()
+        while messages and now - messages[0]["time"] > settings.freshness_seconds:
+            messages.popleft()
+        while len(messages) > settings.context_count:
+            messages.popleft()
+        return list(messages)
 
     def add_irc(self, line, channel, bot_name, now, settings):
         self.deleted = OrderedDict((key, at) for key, at in self.deleted.items() if now - at <= 300)
@@ -358,6 +359,7 @@ class Autonomous:
         self.consumed_ids = deque(maxlen=1000)
         self.quota_error = False
         self._safety_stat = None
+        self._safety_invalid = False
         self._last_ui_status = ""
         self._last_ui_reason = ""
         self._load_quota()
@@ -371,15 +373,17 @@ class Autonomous:
                 self._last_ui_status = str(last_status)
                 raw_reason = "" if last_reason is None else str(last_reason).split(",", 1)[0].strip()
                 self._last_ui_reason = raw_reason if re.fullmatch(r"[a-z0-9_]{1,48}", raw_reason) else ""
+            quota, requests = self._hourly_usage(now)
             payload = dict(
                 enabled=bool(self.settings.enabled),
                 mode=self.settings.mode,
-                requests_used=sum(now - stamp < 3600 for stamp in self.requests),
+                requests_used=len(requests),
                 requests_limit=int(self.settings.request_hourly_limit),
-                replies_used=sum(now - stamp < 3600 for stamp in self.quota),
+                replies_used=len(quota),
                 replies_limit=int(self.settings.hourly_limit),
                 last_status=self._last_ui_status,
                 last_reason=self._last_ui_reason,
+                wait_reason=self._check_reason(now, quota, requests, scheduled=True),
             )
         emit_ui("autonomous", **payload)
 
@@ -391,7 +395,7 @@ class Autonomous:
             marker = None
         if marker != self._safety_stat:
             self._safety_stat = marker
-            self.safety_store.snapshot()
+            self._safety_invalid = bool(self.safety_store.snapshot().error)
 
     def _print_event(self, event):
         print("AUTO_EVENT " + json.dumps(event, ensure_ascii=False), flush=True)
@@ -449,7 +453,10 @@ class Autonomous:
         self.event("settings", reason=("Настройки повреждены: режим выключен." if revision == "invalid" else
                    "Режим выключен." if not settings.enabled else
                    "Предпросмотр включён." if settings.mode == "preview" else "Публикация включена."))
-        self.emit_status("settings", "settings_invalid" if revision == "invalid" else "")
+        # refresh() also runs inside the final publication guard. Leave UI
+        # delivery to the worker's startup snapshot or the next tick.
+        self._last_ui_status = "settings"
+        self._last_ui_reason = "settings_invalid" if revision == "invalid" else ""
 
     def schedule(self, base=None, started_at=None):
         if base is None:
@@ -559,20 +566,67 @@ class Autonomous:
                 row['text'] = clean_text(f"@{row['target']} {row['text']}", CHAT_MAX_CHARS)
         return tuple(rows)
 
+    def _hourly_usage(self, now):
+        return ([t for t in self.quota if now - t < 3600],
+                [t for t in self.requests if now - t < 3600])
+
+    def _checking(self):
+        return self.preparing is not None or self.pending is not None or self.reviewing is not None
+
+    def _settling(self, now):
+        return (self.batch_started is not None and now - self.last_message_at < self.settings.settle_seconds
+                and now - self.batch_started < self.settings.max_wait_seconds)
+
+    def _check_reason(self, now, quota, requests, *, new_context=True, scheduled=False):
+        """Only the scheduler waits for a new batch, an idle worker and the next check."""
+        settings = self.settings
+        if self.revision == "invalid":
+            return "settings_invalid"
+        if not settings.enabled:
+            return "disabled"
+        if self.quota_error:
+            return "quota_storage_error"
+        if not self.connected:
+            return "disconnected"
+        if self.paid_busy():
+            return "paid_priority"
+        if scheduled and self._safety_invalid:
+            return "settings_invalid"
+        if scheduled and self._checking():
+            return "checking"
+        if new_context and len(requests) >= settings.request_hourly_limit:
+            return "quota_exhausted"
+        if len(quota) >= settings.hourly_limit:
+            return "publication_quota_exhausted"
+        if quota and now - quota[-1] < settings.pause_seconds:
+            return "pause"
+        if scheduled and now < self.next_check:
+            return "waiting_next_check"
+        rows = self.buffer.fresh(now, settings, prune=False) if scheduled else self.buffer.messages
+        if (not rows or now - rows[-1]["time"] > settings.active_seconds
+                or new_context and rows[-1]["sequence"] <= self.last_checked
+                or scheduled and self.batch_started is None):
+            return "no_messages"
+        if len(rows) < settings.min_messages:
+            return "min_messages"
+        if len({row["author"] for row in rows}) < settings.min_authors:
+            return "min_authors"
+        if scheduled and self._settling(now):
+            return "settling"
+        return "ready"
+
+    @state_locked
+    def wait_reason(self):
+        """Read the scheduler state without consuming chat, quota or a decision."""
+        now = self.clock()
+        return self._check_reason(now, *self._hourly_usage(now), scheduled=True)
+
+    @state_locked
     def eligible(self, *, new_context=True):
-        with self._state_lock:
-            now, settings = self.clock(), self.settings
-            self.quota = [t for t in self.quota if now - t < 3600]
-            self.requests = [t for t in self.requests if now - t < 3600]
-            rows = self.buffer.fresh(now, settings)
-            return (self.connected and settings.enabled and not self.quota_error and not self.paid_busy()
-                    and len(self.quota) < settings.hourly_limit
-                    and (not self.quota or now - self.quota[-1] >= settings.pause_seconds)
-                    and len(rows) >= settings.min_messages
-                    and len({row["author"] for row in rows}) >= settings.min_authors
-                    and now - rows[-1]["time"] <= settings.active_seconds
-                    and (not new_context or (rows[-1]["sequence"] > self.last_checked
-                                            and len(self.requests) < settings.request_hourly_limit)))
+        now = self.clock()
+        self.quota, self.requests = self._hourly_usage(now)
+        self.buffer.fresh(now, self.settings)
+        return self._check_reason(now, self.quota, self.requests, new_context=new_context) == "ready"
 
     def write_quota(self, quota, requests, text):
         write_json(self.root / "autonomous-quota.json", {"times": quota, "requests": requests, "last_text": text,
@@ -1002,7 +1056,7 @@ class Autonomous:
                     else:
                         self.schedule(pending.base_delay, pending.started_at)
             self.reviewing = None
-        if self.preparing is not None or self.pending is not None or self.reviewing is not None or self.clock() < self.next_check:
+        if self._checking() or self.clock() < self.next_check:
             self.emit_status()
             return
         now = self.clock()
@@ -1019,14 +1073,14 @@ class Autonomous:
                               else 'publication_quota_exhausted')
                     await self.record_selector_skip(reason)
                     self.emit_status("skipped", reason)
-            else:
-                self.emit_status()
+                    return
+            self.emit_status()
             return
-        if (now - self.last_message_at < self.settings.settle_seconds
-                and now - self.batch_started < self.settings.max_wait_seconds):
+        if self._settling(now):
             self.emit_status()
             return
         policy = self.safety_store.snapshot()
+        self._safety_invalid = bool(policy.error)
         if policy.error:
             if not getattr(self, '_safety_error_reported', False):
                 self._safety_error_reported = True
@@ -1086,15 +1140,18 @@ class Autonomous:
         pending = Pending(None, generation, rows, new_ids, now, cancel, window, local_snapshot,
                           history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode,
                           base_delay, reply_sources=tuple(_reply_sources(recent_replies, request_channel)))
-        if self.history_store is not None:
-            mode = self.settings.mode
-            request_cfg = dict(self.cfg)
-            self.preparing = pending
-            try:
+        self.preparing = pending
+        try:
+            # Report checking before submission, never from a reservation callback.
+            self.emit_status()
+            if self.history_store is not None:
+                mode = self.settings.mode
+                request_cfg = dict(self.cfg)
                 history_ref[0] = await asyncio.to_thread(self.history_store.add, "autonomous", "generating",
                     channel=request_cfg.get("TWITCH_CHANNEL", ""), model=request_cfg.get("AI_MODEL", ""), mode=mode)
-            finally:
-                self.preparing = None
+        finally:
+            self.preparing = None
+        if self.history_store is not None:
             if generation != self.generation or not self.connected:
                 await self.finish_history(pending, "cancelled",
                     reason='moderation_cancelled' if generation == self.moderation_generation else 'cancelled')

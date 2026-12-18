@@ -613,6 +613,7 @@ class Bot:
             emit_ui("chat", state="disconnected")
             emit_ui("eventsub", state="disconnected")
             self.autonomous.disconnect()
+            self.autonomous.emit_status()
             self.fragments.clear()
             self.histories.clear()
             self.history_times.clear()
@@ -632,6 +633,7 @@ class Bot:
                                        reason="Соединение закрыто до обработки вопроса.")
                 print(f"Награда {redemption_id} от {user}: соединение закрыто до ответа; проверьте возврат баллов вручную.", flush=True)
                 queue.task_done()
+            emit_ui("queue", size=0, phase="finished")
             writer.close()
             try:
                 await writer.wait_closed()

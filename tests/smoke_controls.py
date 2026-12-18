@@ -1,5 +1,6 @@
 """On-demand catalogs, autonomous reset and nested wheel handling; no network."""
 
+import gc
 import io
 import json
 import os
@@ -15,7 +16,8 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from PySide6.QtCore import QPoint, QPointF, Qt, QAbstractAnimation
+from PySide6.QtCore import QPoint, QPointF, Qt, QAbstractAnimation, QEvent
+from shiboken6 import isValid
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QScrollArea, QVBoxLayout, QWidget
@@ -57,6 +59,37 @@ def wheel(widget, delta):
     wait_for(lambda: all(area._scroll.state() == QAbstractAnimation.Stopped for area in areas)
              and all(motion.state() == QAbstractAnimation.Stopped for motion in inner), "Scroll motion did not settle")
     return event.isAccepted()
+
+
+def check_fallback_popup(app):
+    for iteration in range(8):
+        control = model_catalog_gui.FallbackModelControl("first")
+        control.replace_models([testing.Model("first"), testing.Model("second")])
+        control.show()
+        combo = control.combo
+        view = combo.view()
+        for key in (Qt.Key_Return, Qt.Key_Escape):
+            control.setText("first")
+            QTest.mouseClick(combo.lineEdit(), Qt.LeftButton)
+            app.processEvents()
+            assert view.isVisible()
+            rect = view.visualRect(combo.model().index(1, 0))
+            QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=QPoint(rect.left() + 22, rect.center().y()))
+            assert view.isVisible() and control.text() == "first,second"
+            view.setCurrentIndex(combo.model().index(0, 0))
+            QTest.keyClick(view, Qt.Key_Space)
+            assert control.text() == "second"
+            QTest.keyClick(view, Qt.Key_Space)
+            assert view.isVisible() and control.text() == "second,first"
+            QTest.keyClick(view, key)
+            assert not view.isVisible() and control.text() == "second,first"
+        if iteration % 2:
+            combo.showPopup()
+        control.deleteLater()
+        app.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.processEvents()
+        gc.collect()
+        assert not isValid(view) and not isValid(combo)
 
 
 def check_scrolling(app):
@@ -258,6 +291,7 @@ def main():
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")
     app.setStyleSheet(gui.STYLE)
+    check_fallback_popup(app)
     main_thread = get_ident()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)

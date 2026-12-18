@@ -2,6 +2,7 @@
 from PySide6.QtGui import QColor, QPalette, QFont, QFontDatabase
 from PySide6.QtCore import Qt, QObject, QEvent
 from PySide6.QtWidgets import QWidget
+from shiboken6 import isValid
 from paths import resource_path
 from functools import lru_cache
 
@@ -149,6 +150,9 @@ def load_fonts(app):
 class _ThemeRefresh(QObject):
     """Rebuild cached palette brushes in parent order, before the next paint."""
     def refresh(self, widget):
+        # A style callback can delete another widget in a snapshot of children.
+        if not isValid(widget):
+            return
         if widget.isHidden():
             # Only watch the root of a hidden branch. Qt sends Show after
             # layout and before the first paint, even for nested native tabs.
@@ -158,13 +162,20 @@ class _ThemeRefresh(QObject):
         if widget.testAttribute(Qt.WA_WState_Polished):
             style = widget.style()
             style.unpolish(widget)
+            if not isValid(widget):
+                return
             style.polish(widget)
+            if not isValid(widget):
+                return
             QWidget.update(widget)  # Item views overload update(index).
         for child in widget.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
             self.refresh(child)
 
     def eventFilter(self, watched, event):
-        if QEvent.type(event) == QEvent.Show:
+        kind = QEvent.type(event)
+        if kind == QEvent.Destroy and isValid(watched):
+            watched.removeEventFilter(self)
+        elif kind == QEvent.Show:
             self.refresh(watched)
         return False
 
@@ -196,7 +207,7 @@ def apply_theme(app, theme):
         if not hasattr(app, "_studio_theme_refresh"):
             app._studio_theme_refresh = _ThemeRefresh(app)
         for window in app.topLevelWidgets():
-            if window.parentWidget() is None:
+            if isValid(window) and window.parentWidget() is None:
                 app._studio_theme_refresh.refresh(window)
 
 

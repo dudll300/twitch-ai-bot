@@ -12,10 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtCore import Qt, QSize, QPoint, QPointF, QEvent, QAbstractAnimation
 from PySide6.QtGui import QColor, QPalette, QMouseEvent, QEnterEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSpinBox, QStyleOptionComboBox
+from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSpinBox, QStyleOptionComboBox, QWidget, QListWidget
+from shiboken6 import isValid
 
 import gui
-from studio_theme import PALETTES
+from studio_theme import PALETTES, apply_theme
+from studio_rows import RowSelectionMotion
 from studio_controls import NumberInput, OrbitScrollArea
 from ui_widgets import NoWheelComboBox, MasterDetail, card
 
@@ -25,9 +27,38 @@ def near(actual, expected):
     return max(abs(a - b) for a, b in zip(actual.getRgb()[:3], target.getRgb()[:3])) < 5
 
 
+def check_theme_and_row_lifetime(app):
+    host = QWidget()
+    host.show()
+    for iteration, theme in enumerate(("light", "dark") * 3):
+        branch = QWidget(host)
+        branch.hide()
+        view = QListWidget(branch)
+        selection = RowSelectionMotion(view)
+        view.addItems(["First", "Second"])
+        view.setCurrentRow(0)
+        for choice in (theme, "light" if theme == "dark" else "dark", theme):
+            apply_theme(app, choice)
+        if iteration % 3:
+            branch.show()
+            assert view.palette().color(QPalette.Text).name() == PALETTES[theme]["text"].lower()
+            view.resize(310, 120)  # Queue selection work just before deletion.
+        branch.deleteLater()
+        app.sendPostedEvents(None, QEvent.DeferredDelete)
+        assert not isValid(branch) and not isValid(selection)
+        # A previous sibling can disappear while walking a snapshot of children.
+        app._studio_theme_refresh.refresh(branch)
+    host.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    app.processEvents()
+    gc.collect()
+
+
 def main():
     app = QApplication([])
     app.setStyle("Fusion")
+    apply_theme(app, "dark")
+    check_theme_and_row_lifetime(app)
     timings = []
     popup_count = 0
     with tempfile.TemporaryDirectory() as directory:

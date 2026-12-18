@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 
 
 def build_id():

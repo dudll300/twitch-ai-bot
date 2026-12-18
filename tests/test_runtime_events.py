@@ -172,6 +172,104 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(state.consume(bad_bool))
         self.assertFalse(state.consume(bad_neg))
 
+    def test_wait_reason_is_allowlisted_deduplicated_and_independent_of_last_decision(self):
+        state, lines = RuntimeState(), []
+        emitter = UiEventEmitter("session", lines.append, secrets=("private_key",))
+        emitter.emit("lifecycle", state="starting")
+        emitter.emit("autonomous", last_status="silent", last_reason="no_reason", wait_reason="pause")
+        emitter.emit("autonomous", wait_reason="min_authors")
+        emitter.emit("autonomous", wait_reason="min_authors")
+        emitter.emit("autonomous", wait_reason="checking")
+        self.assertEqual(len(lines), 4)
+        for line in lines:
+            self.assertTrue(state.consume(line))
+        self.assertEqual((state.auto_wait_reason, state.auto_last_status, state.auto_last_reason),
+                         ("checking", "silent", "no_reason"))
+        for invalid in ("private_key", "provider_error", "private chat text", "pause\n", "a" * 49, 42):
+            with self.subTest(invalid=invalid):
+                emitter.emit("autonomous", wait_reason=invalid)
+                self.assertNotIn("wait_reason", json.loads(lines[-1][len(PREFIX):])["data"])
+                forged = json.loads(lines[3][len(PREFIX):])
+                forged["seq"] = 10
+                forged["data"]["wait_reason"] = invalid
+                self.assertFalse(state.consume(PREFIX + json.dumps(forged)))
+                self.assertEqual(state.auto_wait_reason, "checking")
+
+    def test_autonomous_wait_reasons_follow_live_gates_without_changing_context(self):
+        from autonomous import Autonomous, AutoSettings, save_settings
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            now, busy = 10000., False
+            auto = Autonomous({"TWITCH_CHANNEL": "channel", "TWITCH_BOT_NAME": "helper"}, root,
+                              clock=lambda: now, emit=lambda event: None)
+            self.assertEqual(auto.wait_reason(), "disabled")
+            path = root / "autonomous.json"
+            path.write_text("invalid")
+            auto.refresh()
+            self.assertEqual(auto.wait_reason(), "settings_invalid")
+            save_settings(path, AutoSettings(enabled=True))
+            auto.refresh()
+            self.assertEqual(auto.wait_reason(), "disconnected")
+            auto.connect(None, lambda: busy)
+            self.assertEqual(auto.wait_reason(), "no_messages")
+            for index in range(3):
+                auto.receive(f":viewer!u PRIVMSG #channel :Вопрос об игре {index}")
+                self.assertEqual(auto.wait_reason(), "min_messages" if index < 2 else "min_authors")
+            auto.receive(":other!u PRIVMSG #channel :Как пройти босса?")
+            self.assertEqual(auto.wait_reason(), "settling")
+            now += auto.settings.settle_seconds
+            self.assertEqual(auto.wait_reason(), "ready")
+            self.assertTrue(auto.eligible())
+            auto.next_check = now + 5
+            self.assertEqual(auto.wait_reason(), "waiting_next_check")
+            auto.next_check = now
+            auto.quota = [now]
+            self.assertEqual(auto.wait_reason(), "pause")
+            auto.quota *= auto.settings.hourly_limit
+            self.assertEqual(auto.wait_reason(), "publication_quota_exhausted")
+            auto.requests = [now] * auto.settings.request_hourly_limit
+            self.assertEqual(auto.wait_reason(), "quota_exhausted")
+            busy = True
+            self.assertEqual(auto.wait_reason(), "paid_priority")
+            busy, auto.quota_error = False, True
+            self.assertEqual(auto.wait_reason(), "quota_storage_error")
+            auto.quota_error = False
+            now += 3600
+            self.assertEqual(auto.wait_reason(), "no_messages")
+            self.assertEqual((len(auto.buffer.messages), len(auto.quota), len(auto.requests)), (4, 8, 40))
+            auto.disconnect()
+            self.assertEqual(auto.wait_reason(), "disconnected")
+
+    def test_autonomous_checking_event_stays_outside_real_http_reservation(self):
+        import asyncio
+        from autonomous import Autonomous, AutoSettings, save_settings
+        from safety_settings import policy_scope
+        from test_autonomous import FakeExecutor, line
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_settings(root / "autonomous.json", AutoSettings(enabled=True, settle_seconds=0))
+            auto = Autonomous({"TWITCH_CHANNEL": "channel", "TWITCH_BOT_NAME": "helper"}, root,
+                              clock=lambda: 10000., emit=lambda event: None)
+            auto.executor = FakeExecutor()
+            auto.connect(None, lambda: False)
+            for index in range(3):
+                auto.receive(line(f"viewer{index}", f"Вопрос об игре {index}"))
+            lines = []
+            install_ui_events(UiEventEmitter(write=lines.append))
+            try:
+                asyncio.run(auto.tick())
+                self.assertEqual(auto.wait_reason(), "checking")
+                self.assertEqual(json.loads(lines[-1][len(PREFIX):])["data"]["wait_reason"], "checking")
+                with policy_scope(auto.safety_store, auto.pending.policy):
+                    lines.clear()
+                    auto.executor.kwargs[-1]["before_request"]()
+                    self.assertEqual(lines, [])
+                auto.emit_status()
+                self.assertEqual(json.loads(lines[-1][len(PREFIX):])["data"]["requests_used"], 1)
+            finally:
+                install_ui_events(None)
+                auto.close()
+
     def test_history_sessions_and_detail_safety_events_support_current_and_legacy_dbs(self):
         import sqlite3
         from safety import SafetyReview

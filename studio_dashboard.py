@@ -25,6 +25,23 @@ AUTO_STATUS_NAMES = {
     "skipped": "пропущено",
     "error": "ошибка",
 }
+AUTO_WAIT_NAMES = {
+    "disabled": "Режим выключен",
+    "settings_invalid": "Ошибка настроек",
+    "quota_storage_error": "Ошибка счётчика квот",
+    "disconnected": "Нет связи с чатом",
+    "paid_priority": "Приоритет у награды",
+    "quota_exhausted": "Лимит AI исчерпан",
+    "publication_quota_exhausted": "Лимит реплик исчерпан",
+    "pause": "Пауза после реплики",
+    "waiting_next_check": "Пауза между проверками",
+    "no_messages": "Ждёт новых сообщений",
+    "min_messages": "Мало сообщений",
+    "min_authors": "Ждёт других авторов",
+    "settling": "Ждёт паузу в разговоре",
+    "checking": "Идёт проверка AI",
+    "ready": "Готов к проверке",
+}
 AUTO_REASON_NAMES = {
     **REASON_NAMES,
     "answer": "ответ",
@@ -354,7 +371,9 @@ class Dashboard(QWidget):
         settings = self._auto_settings
         if state is not None and state.auto_known:
             line = (f"AI-запросы за час: {state.auto_requests_used} / {state.auto_requests_limit} · "
-                    f"Реплики за час: {state.auto_replies_used} / {state.auto_replies_limit}")
+                    f"Реплики: {state.auto_replies_used}/{state.auto_replies_limit}")
+            if wait_text := AUTO_WAIT_NAMES.get(state.auto_wait_reason):
+                line += f" · {wait_text}"
             if state.auto_last_status:
                 status_text = AUTO_STATUS_NAMES.get(state.auto_last_status, state.auto_last_status)
                 reason_text = AUTO_REASON_NAMES.get(state.auto_last_reason, "") if state.auto_last_reason else ""

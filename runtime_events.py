@@ -19,12 +19,17 @@ ALLOWED = {
     "reply": {"state", "record_id"},
     "settings": {"section", "version"},
     "autonomous": {"enabled", "mode", "requests_used", "requests_limit",
-                   "replies_used", "replies_limit", "last_status", "last_reason"},
+                   "replies_used", "replies_limit", "last_status", "last_reason", "wait_reason"},
 }
 INT_FIELDS = {"size", "expires_in", "requests_used", "requests_limit", "replies_used", "replies_limit"}
 BOOL_FIELDS = {"enabled"}
 AUTONOMOUS_MODES = {"preview", "publish"}
 AUTONOMOUS_STATUSES = {"", "idle", "settings", "pending", "silent", "preview", "published", "skipped", "error"}
+AUTONOMOUS_WAIT_REASONS = {
+    "disabled", "settings_invalid", "quota_storage_error", "disconnected", "paid_priority",
+    "quota_exhausted", "publication_quota_exhausted", "pause", "waiting_next_check",
+    "no_messages", "min_messages", "min_authors", "settling", "checking", "ready",
+}
 CODE_RE = re.compile(r"^[a-z0-9_]{1,48}$")
 _emitter = None
 
@@ -77,7 +82,10 @@ class UiEventEmitter:
             if "enabled" in clean and type(clean["enabled"]) is not bool:
                 clean.pop("enabled", None)
         for key, value in tuple(clean.items()):
-            if isinstance(value, str):
+            if key == "wait_reason":
+                if value not in AUTONOMOUS_WAIT_REASONS or any(secret in value for secret in self.secrets):
+                    clean.pop(key)
+            elif isinstance(value, str):
                 for secret in self.secrets:
                     value = value.replace(secret, "[секрет скрыт]")
                 value = " ".join(value.split())
@@ -145,6 +153,7 @@ class RuntimeState:
     auto_replies_limit: int = 0
     auto_last_status: str = ""
     auto_last_reason: str = ""
+    auto_wait_reason: str = ""
 
     def consume(self, line):
         if not line.startswith(PREFIX):
@@ -185,6 +194,8 @@ class RuntimeState:
                 self.session = session
             if kind == "queue" and (type(data.get("size")) is not int or data["size"] < 0):
                 return False
+            if kind == "autonomous" and "wait_reason" in data and data["wait_reason"] not in AUTONOMOUS_WAIT_REASONS:
+                return False
             self.sequence = seq
             if kind == "lifecycle":
                 self.process = data.get("state", self.process)
@@ -216,6 +227,7 @@ class RuntimeState:
                 self.settings[data["section"]] = str(data.get("version", ""))
             elif kind == "autonomous":
                 self.auto_known = True
+                self.auto_wait_reason = data.get("wait_reason", self.auto_wait_reason)
                 if "enabled" in data:
                     self.auto_enabled = data["enabled"]
                 if data.get("mode") in AUTONOMOUS_MODES:

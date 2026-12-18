@@ -2,6 +2,7 @@
 from PySide6.QtCore import Qt, QSize, QRectF, QPointF, QObject, QEvent, QTimer
 from PySide6.QtGui import QPainter, QPen, QColor, QFont, QTextLayout, QTextOption, QRegion
 from PySide6.QtWidgets import QStyledItemDelegate, QStyle, QAbstractItemView
+from shiboken6 import isValid
 from studio_controls import colors
 from studio_motion import SpringMotion
 
@@ -37,11 +38,16 @@ class RowSelectionMotion(QObject):
                        immediate=immediate or self.rect.isEmpty() or not self.view.isVisible())
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.Resize:
-            QTimer.singleShot(0, self, lambda: self.select(self.view.currentRow()))
-        elif event.type() == QEvent.Hide:
+        kind = QEvent.type(event)
+        if kind == QEvent.Resize:
+            QTimer.singleShot(0, self, self._reselect)
+        elif kind == QEvent.Hide and isValid(self.view):
             self.motion.finish()
         return False
+
+    def _reselect(self):
+        if isValid(self) and isValid(self.view):
+            self.select(self.view.currentRow())
 
     def paint(self, painter, bounds):
         rect = self.rect.translated(0, -self.view.verticalScrollBar().value()).adjusted(1, 1, -1, -1)

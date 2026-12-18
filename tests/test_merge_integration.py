@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import ai_client
 import bot
-from runtime_events import PREFIX, UiEventEmitter, emit_ui, install_ui_events
+from runtime_events import PREFIX, RuntimeState, UiEventEmitter, emit_ui, install_ui_events
 import worker
 
 
@@ -112,6 +112,62 @@ class BotTelemetryTests(unittest.IsolatedAsyncioTestCase):
         ready = [row for row in events(self.lines) if row["type"] == "chat" and row["data"]["state"] == "ready"]
         self.assertEqual(len(ready), 3)
         self.assertIn(b"PONG :server\r\n", [call.args[0] for call in writer.write.call_args_list])
+
+    async def test_reconnect_clears_active_and_queued_rewards_but_keeps_session_totals(self):
+        state = RuntimeState()
+        emit_ui("lifecycle", state="starting")
+        emit_ui("queue", phase="queued", size=1)
+        emit_ui("queue", phase="started", size=0)
+        emit_ui("reply", state="sent")
+        emit_ui("queue", phase="finished", size=0)
+        first, second = asyncio.StreamReader(), asyncio.StreamReader()
+        for reader in (first, second):
+            reader.feed_data(b":server ROOMSTATE #channel\r\n")
+        second.feed_eof()
+        writer = AsyncMock()
+        writer.write, writer.close = Mock(), Mock()
+        started = asyncio.Event()
+
+        async def record(status, **fields):
+            if status == "generating":
+                started.set()
+                await asyncio.Event().wait()  # Disconnect before any AI call.
+
+        def listener(client, channel, token, on_question, **kwargs):
+            fixture = AsyncMock()
+            async def listen():
+                if not started.is_set():
+                    await on_question("viewer", "123", "Как играть?", "one")
+                    await on_question("other", "456", "Как пройти босса?", "two")
+                await asyncio.Event().wait()
+            fixture.run.side_effect = listen
+            return fixture
+
+        with patch.object(bot, "get_access_token", return_value="fixture"), \
+                patch.object(bot, "RewardListener", side_effect=listener), \
+                patch.object(bot.asyncio, "open_connection", side_effect=[(first, writer), (second, writer)]), \
+                patch.object(self.instance, "history_add", side_effect=record):
+            task = asyncio.create_task(self.instance.connection())
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                for line in self.lines:
+                    self.assertTrue(state.consume(line))
+                self.lines.clear()
+                self.assertEqual((state.queue, state.processing, state.questions, state.answers), (1, True, 3, 1))
+            finally:
+                first.feed_eof()
+                await asyncio.wait_for(task, 3)
+            for line in self.lines:
+                self.assertTrue(state.consume(line))
+            self.assertEqual((state.chat, state.queue, state.processing), ("disconnected", 0, False))
+            self.lines.clear()
+            await asyncio.wait_for(self.instance.connection(), 3)
+            for line in self.lines:
+                self.assertTrue(state.consume(line))
+                if state.chat == "ready":
+                    break
+            self.assertEqual((state.chat, state.queue, state.processing), ("ready", 0, False))
+            self.assertEqual((state.questions, state.answers), (3, 1))
 
     async def test_clearchat_during_generation_cancels_only_affected_rewards(self):
         reader, writer = asyncio.StreamReader(), AsyncMock()

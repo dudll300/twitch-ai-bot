@@ -10,12 +10,13 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtCore import QPoint, QSize
-from PySide6.QtGui import QColor, QFont, QFontDatabase
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage
 from PySide6.QtWidgets import QApplication, QFrame, QMessageBox
 from PySide6.QtTest import QTest
 
 import gui
-from runtime_events import UiEventEmitter
+from runtime_events import AUTONOMOUS_WAIT_REASONS, UiEventEmitter
+from studio_dashboard import AUTO_WAIT_NAMES
 from gui_theme import apply_theme, PALETTES
 from ui_state import load_ui_state
 
@@ -30,8 +31,15 @@ def check_first_paint(window, theme):
             continue
         point = card.mapTo(window, offset)
         image = window.screen().grabWindow(window.winId(), point.x(), point.y(), 1, 1).toImage()
-        assert not image.isNull()
-        color = image.pixelColor(0, 0)
+        if image.isNull() and QApplication.platformName() == "offscreen":
+            # At fractional DPI Qt's offscreen grab can clip physical pixels at
+            # the logical window edge. Sample the same frame without repainting.
+            frame = window.backingStore().paintDevice()
+            assert isinstance(frame, QImage)
+            color = frame.pixelColor(point * frame.devicePixelRatioF())
+        else:
+            assert not image.isNull()
+            color = image.pixelColor(0, 0)
         assert max(abs(a - b) for a, b in zip(color.getRgb(), expected.getRgb())) <= 22, (
             window.pages.currentIndex(), point, theme, color.name(), expected.name())
         checked += 1
@@ -152,7 +160,8 @@ def main():
             emitter.emit("settings", section="context", version=window.local_context_page.saved.revision)
             window._append_log(lines[-1])
             emitter.emit("autonomous", enabled=False, mode="preview", requests_used=2, requests_limit=30,
-                         replies_used=1, replies_limit=8, last_status="silent", last_reason="no_reason")
+                         replies_used=1, replies_limit=8, last_status="silent", last_reason="no_reason",
+                         wait_reason="disabled")
             window._append_log(lines[-1])
             # Verify honest live-apply footer states across all three live sections.
             for page_idx in (gui.PAGE_AUTONOMOUS, gui.PAGE_SAFETY, gui.PAGE_LOCAL_CONTEXT):
@@ -161,7 +170,8 @@ def main():
             # Dashboard quick mode toggle preserves unsaved autonomous drafts and rolls back on write error.
             window._navigate(gui.PAGE_ACTIVITY)
             assert "AI-запросы за час: 2 / 30" in window.dashboard.participation_quota.text()
-            assert "промолчал" in window.dashboard.participation_quota.text()
+            assert "Последнее решение: промолчал · нет повода" in window.dashboard.participation_quota.text()
+            assert "Режим выключен" in window.dashboard.participation_quota.text()
             assert window.dashboard.states["chat"].isVisible()
             window.autonomous_page.autonomous_prompt.setPlainText("Черновик при переключении с эфира")
             with patch("autonomous_gui.save_settings", side_effect=OSError("disk full")):
@@ -195,8 +205,18 @@ def main():
             window._append_log(lines[-1])
             window.dashboard.store.session = window._runtime.session
             window.dashboard.store.add("reward", "sent", viewer="demo_viewer", question="Как пройти этот момент?", answer="Попробуй дождаться паузы после атаки и зайти сбоку.", sent_text="@demo_viewer попробуй дождаться паузы после атаки и зайти сбоку.")
+            # A read started on navigation can still contain the empty session.
+            window.dashboard._cancel_read()
             window.dashboard.refresh()
-            QTest.qWait(120)
+            for _ in range(100):
+                if window.dashboard.conversation.count():
+                    break
+                QTest.qWait(20)
+            assert window.dashboard.conversation.count() == 2
+            emitter.emit("autonomous", enabled=True, wait_reason="min_authors")
+            window._append_log(lines[-1])
+            assert "Реплики: 1/8 · Ждёт других авторов" in window.dashboard.participation_quota.text()
+            assert "Последнее решение: промолчал · нет повода" in window.dashboard.participation_quota.text()
             for theme in ("light", "dark"):
                 window.theme_control.setCurrentIndex(window.theme_control.findData(theme))
                 for size_name, size in (("wide", QSize(1240, 860)), ("compact", QSize(800, 480))):
@@ -206,6 +226,18 @@ def main():
                         assert window.pages.widget(index).isVisible()
                         app.processEvents()
                         check_first_paint(window, theme)
+                        if index == gui.PAGE_ACTIVITY and size_name == "wide":
+                            dashboard = window.dashboard
+                            viewport = dashboard.scroll.viewport()
+                            quota = dashboard.participation_quota
+                            assert AUTO_WAIT_NAMES.keys() == AUTONOMOUS_WAIT_REASONS
+                            assert "Ждёт других авторов" in quota.text().splitlines()[0]
+                            for reason in AUTO_WAIT_NAMES.values():
+                                line = quota.text().splitlines()[0].replace("Ждёт других авторов", reason)
+                                assert quota.fontMetrics().horizontalAdvance(line) <= quota.width(), (theme, line, quota.width())
+                            for control in (dashboard.conversation, dashboard.auto_mode_control, dashboard.participation_quota):
+                                bounds = control.rect().translated(control.mapTo(viewport, QPoint()))
+                                assert control.isVisible() and viewport.rect().contains(bounds), (theme, bounds, viewport.rect())
                         assert window.width() <= size.width(), (theme, size_name, index, window.width())
                         assert window.height() <= size.height(), (theme, size_name, index, window.height())
                         if size_name == "compact":
