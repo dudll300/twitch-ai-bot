@@ -327,7 +327,13 @@ class ContainedWheel:
 
 
 class ScrollListView(ContainedWheel, QListView):
-    pass
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        popup = self.window()
+        if popup is not self:
+            shape = popup.findChild(PopupShape, options=Qt.FindDirectChildrenOnly)
+            if shape is not None:
+                shape.update_mask()
 
 
 class ScrollListWidget(ContainedWheel, QListWidget):
@@ -423,31 +429,41 @@ class ScrollPlainTextEdit(QTextEdit):
         event.accept()
 
 
-class PopupShape(QObject):
-    """Clip the actual popup window, including the native background behind it."""
+class PopupShape(QFrame):
+    """Clip the popup window and paint its rounded backing without filtering QComboBoxPrivateContainer."""
     def __init__(self, popup):
         super().__init__(popup)
-        self.popup = popup
-        popup.installEventFilter(self)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAutoFillBackground(False)
+        self.lower()
+        self.show()
 
     def update_mask(self):
+        popup = self.parentWidget()
+        if popup is None:
+            return
+        rect = popup.rect()
+        if rect.isEmpty():
+            return
+        if self.geometry() != rect:
+            self.setGeometry(rect)
         path = QPainterPath()
-        path.addRoundedRect(QRectF(self.popup.rect()), 16, 16)
-        self.popup.setMask(QRegion(path.toFillPolygon().toPolygon()))
+        path.addRoundedRect(QRectF(rect), 16, 16)
+        mask = QRegion(path.toFillPolygon().toPolygon())
+        if popup.mask() != mask:
+            popup.setMask(mask)
 
-    def eventFilter(self, watched, event):
-        if event.type() == QEvent.Resize:
-            self.update_mask()
-        elif event.type() == QEvent.Paint:
-            # QComboBox's private container bypasses QFrame's styled paint
-            # path on Windows. Paint its actual window, not an inner view.
-            painter = QPainter(watched)
+    def paintEvent(self, event):
+        c = colors()
+        painter = QPainter(self)
+        try:
             painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
-            painter.setPen(QPen(QColor(colors()["border"]), 1))
-            painter.setBrush(QColor(colors()["raised"]))
-            painter.drawRoundedRect(QRectF(watched.rect()).adjusted(.5, .5, -.5, -.5), 16, 16)
-            return True
-        return False
+            painter.setPen(QPen(QColor(c["border"]), 1))
+            painter.setBrush(QColor(c["raised"]))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 16, 16)
+        finally:
+            painter.end()
 
 
 class NoWheelComboBox(QComboBox):

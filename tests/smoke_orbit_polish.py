@@ -1,4 +1,5 @@
 """Native regressions from the Orbit visual review; temporary data, no APIs."""
+import gc
 import os
 from pathlib import Path
 import sys
@@ -122,18 +123,37 @@ def main():
                         assert max(heights) - min(heights) <= 2, heights
                         assert max(heights) < 115, heights
             assert popup_count >= 20
-            # Rounding the native popup must retain keyboard selection.
-            combo = NoWheelComboBox()
-            combo.addItems(["First", "Second", "Third"])
-            combo.show()
-            combo.showPopup()
+            # Rounding the native popup must retain keyboard selection and lifecycle safety
+            # across visible/hidden combos, live resizes, theme changes and deletion.
+            for iteration in range(24):
+                combo = NoWheelComboBox()
+                combo.addItems(["First", "Second", "Third"])
+                if iteration % 2 == 0:
+                    combo.show()
+                combo.showPopup()
+                app.processEvents()
+                popup = combo.view().window()
+                assert not popup.mask().contains(QPoint(0, 0)), "Square popup underlay"
+                assert popup.mask().contains(popup.rect().center())
+                if iteration % 3 == 0:
+                    popup.resize(popup.width() + 24, popup.height() + 12)
+                    app.processEvents()
+                    assert not popup.mask().contains(QPoint(0, 0))
+                if iteration % 4 == 0:
+                    QTest.keyClick(combo.view(), Qt.Key_End)
+                    QTest.keyClick(combo.view(), Qt.Key_Return)
+                    assert combo.currentIndex() == 2
+                elif iteration % 4 == 1:
+                    QTest.keyClick(combo.view(), Qt.Key_Escape)
+                else:
+                    combo.hidePopup()
+                app.processEvents()
+                assert not combo.view().window().isVisible()
+                combo.close()
+                combo.deleteLater()
+            app.sendPostedEvents(None, QEvent.DeferredDelete)
             app.processEvents()
-            QTest.keyClick(combo.view(), Qt.Key_End)
-            QTest.keyClick(combo.view(), Qt.Key_Return)
-            assert combo.currentIndex() == 2
-            assert not combo.view().window().isVisible()
-            combo.close()
-            combo.deleteLater()
+            gc.collect()
             # The shared card must actually paint a gradient in both themes.
             panel, _ = card()
             panel.resize(300, 160)
