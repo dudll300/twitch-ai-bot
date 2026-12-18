@@ -18,8 +18,9 @@ from recent_context import (PERSONAL_REPLY_SECONDS, PERSONAL_REPLY_LIMIT, PUBLIC
 
 STATUSES = {"generating", "generated", "sent", "preview", "silent", "skipped",
             "cancelled", "error", "send_error", "rejected"}
+REFUND_STATUSES = ("error", "send_error", "cancelled", "skipped", "generated", "generating")
 FIELDS = ("channel", "viewer", "viewer_id", "model", "action", "reason", "question",
-          "answer", "sent_text", "mode")
+          "answer", "sent_text", "mode", "redemption_id")
 SUMMARY = "seq, id, created, updated, kind, status, " + ", ".join(FIELDS)
 SECRET_FIELDS = {"api_key", "ai_api_key", "access_token", "refresh_token", "authorization",
                  "client_secret", "password"}
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS records (
     action TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
     question TEXT NOT NULL DEFAULT '', answer TEXT NOT NULL DEFAULT '',
     sent_text TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT '',
-    context TEXT, search TEXT NOT NULL DEFAULT ''
+    context TEXT, search TEXT NOT NULL DEFAULT '', redemption_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS records_kind_seq ON records(kind, seq);
 CREATE INDEX IF NOT EXISTS records_status_seq ON records(status, seq);
@@ -92,6 +93,10 @@ class MessageHistory:
             return [self.redact(item) for item in value]
         return value
 
+    @staticmethod
+    def _has_redemption_id(connection):
+        return any(row[1] == "redemption_id" for row in connection.execute("PRAGMA table_info(records)"))
+
     def _write(self, operation):
         # All callers execute this in a worker. A storage failure must not
         # change the bot's generation, delivery, reward or quota behavior.
@@ -100,18 +105,22 @@ class MessageHistory:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 with closing(sqlite3.connect(self.path, timeout=2)) as connection:
                     connection.row_factory = sqlite3.Row
+                    connection.execute("PRAGMA synchronous=FULL")
                     if not self._ready:
                         connection.execute("PRAGMA journal_mode=WAL")
                         connection.executescript(SCHEMA)
+                        if self._commit_id is None:
+                            self._commit_id = app_version.build_id()
+                        # Serialize the schema check with other first writers.
+                        connection.execute("BEGIN IMMEDIATE")
+                        if not self._has_redemption_id(connection):
+                            connection.execute("ALTER TABLE records ADD COLUMN redemption_id TEXT NOT NULL DEFAULT ''")
                         columns = {row[1] for row in connection.execute('PRAGMA table_info(safety_events)')}
                         for name, definition in (('http_attempts', "TEXT"), ('twitch_attempted', 'INTEGER'), ('context_metadata', 'TEXT')):
                             if name not in columns:
                                 connection.execute(f'ALTER TABLE safety_events ADD COLUMN {name} {definition}')
-                    connection.execute("PRAGMA synchronous=FULL")
                     with connection:
                         if not self._ready:
-                            if self._commit_id is None:
-                                self._commit_id = app_version.build_id()
                             connection.execute("INSERT OR IGNORE INTO sessions(session,started,version,commit_id) "
                                                "VALUES (?,?,?,?)", (self.session, self._started, app_version.VERSION,
                                                                      self._commit_id))
@@ -271,6 +280,20 @@ class MessageHistory:
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             raise HistoryReadError("Не удалось прочитать историю. Проверьте папку с данными; исходный файл сохранён.") from exc
 
+    def recent_redemption_ids(self, limit=1000):
+        """Return unique IDs oldest first, for FIFO eviction by RewardListener."""
+        def select(connection):
+            if connection is None or limit <= 0 or not self._has_redemption_id(connection):
+                return []
+            ids = {}
+            for row in connection.execute("SELECT redemption_id FROM records WHERE kind='reward' "
+                                          "AND redemption_id!='' ORDER BY seq DESC"):
+                ids[row[0]] = None
+                if len(ids) >= limit:
+                    break
+            return list(reversed(ids))
+        return self._read(select)
+
     def page(self, *, kind="", status="", search="", before=None, limit=50, cancel=None, session=""):
         limit = max(1, min(int(limit), 100))
         clauses, args = [], []
@@ -284,6 +307,9 @@ class MessageHistory:
             clauses.append("status IN ('generated', 'generating', 'skipped', 'cancelled')")
         elif status == "errors":
             clauses.append("status IN ('error', 'send_error')")
+        elif status == "refund_check":
+            clauses.append("kind='reward' AND status IN (" + ",".join("?" for _ in REFUND_STATUSES) + ")")
+            args.extend(REFUND_STATUSES)
         elif status:
             clauses.append("status=?")
             args.append(status)
@@ -293,13 +319,21 @@ class MessageHistory:
         if before is not None:
             clauses.append("seq < ?")
             args.append(int(before))
-        where = " WHERE " + " AND ".join(clauses) if clauses else ""
 
         def select(connection):
             if connection is None:
                 return {"rows": [], "more": False}
+            has_redemption = self._has_redemption_id(connection)
+            query_clauses = list(clauses)
+            if status == "refund_check" and has_redemption:
+                query_clauses.append(
+                    "(redemption_id='' OR NOT EXISTS (SELECT 1 FROM records delivered "
+                    "WHERE delivered.kind='reward' AND delivered.redemption_id=records.redemption_id "
+                    "AND delivered.status='sent'))")
+            query_where = " WHERE " + " AND ".join(query_clauses) if query_clauses else ""
+            columns = SUMMARY if has_redemption else SUMMARY.replace("redemption_id", "'' AS redemption_id")
             rows = [dict(row) for row in connection.execute(
-                "SELECT " + SUMMARY + " FROM records" + where + " ORDER BY seq DESC LIMIT ?",
+                "SELECT " + columns + " FROM records" + query_where + " ORDER BY seq DESC LIMIT ?",
                 (*args, limit + 1))]
             return {"rows": rows[:limit], "more": len(rows) > limit}
         return self._read(select, cancel)
@@ -346,6 +380,7 @@ class MessageHistory:
             if row is None:
                 return None
             result = dict(row)
+            result.setdefault("redemption_id", "")
             result["context"] = json.loads(result["context"]) if result["context"] else None
             result["events"] = [dict(event) for event in connection.execute(
                 "SELECT time, status, note FROM events WHERE record_id=? ORDER BY seq", (record_id,))]

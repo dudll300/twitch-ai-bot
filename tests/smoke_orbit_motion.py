@@ -12,6 +12,7 @@ from PySide6.QtGui import QWheelEvent, QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget, QVBoxLayout
 import gui
+from app_version import app_title
 from studio_controls import OrbitScrollArea, StudioTabs
 from studio_surfaces import GlowSurface
 from ui_widgets import card, scroll_page, ScrollPlainTextEdit
@@ -32,10 +33,17 @@ def main():
             window = gui.MainWindow()
             window.show()
             window.animations_control.setChecked(False)
-            assert window.brand_label.text() == "Twitch AI Bot"
+            assert window.brand_label.text() == window.windowTitle() == app_title()
             header = window.orbit_header
             for size in (QSize(1240, 860), QSize(800, 480)):
                 window.resize(size)
+                app.processEvents()
+                assert window.size() == size
+                assert window.brand_label.width() >= window.brand_label.fontMetrics().horizontalAdvance(app_title())
+                for widget in (window.menu_button, window.brand_label, window.workspace_channel,
+                               window.status, window.start_button, window.restart_button, window.stop_button):
+                    if widget.isVisible():
+                        assert window.rect().contains(widget.mapTo(window, widget.rect().bottomRight()))
                 for page in range(len(gui.PAGES)):
                     window._navigate(page)
                     app.processEvents()

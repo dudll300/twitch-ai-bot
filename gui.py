@@ -13,11 +13,12 @@ from PySide6.QtWidgets import (
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from app_version import VERSION
+from app_version import VERSION, app_title
 from autonomous_gui import AutonomousPage
 from configuration import AI_FALLBACK_MODELS, FIELDS, normalize, read_config, invalidate_tokens, saved_provider_key
 from gui_theme import STYLE
 from history_gui import HistoryPage
+from local_context import validate_document
 from local_context_gui import LocalContextPage
 from model_catalog_gui import ModelCatalogControl, FallbackModelControl
 from paths import data_dir, resource_path
@@ -67,7 +68,7 @@ from ui_widgets import SegmentedControl
 class MainWindow(StudioShell, QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"Twitch AI Bot v{VERSION}")
+        self.setWindowTitle(app_title())
         self.setWindowIcon(QIcon(str(resource_path("assets/app.ico"))))
         available = available_screen_size()
         self._expanded_minimum = QSize(min(800, available.width() - 24), min(480, available.height() - 48))
@@ -212,7 +213,7 @@ class MainWindow(StudioShell, QMainWindow):
         header.addWidget(mark)
         wordmark = QHBoxLayout()
         wordmark.setSpacing(7)
-        self.brand_label = label("Twitch AI Bot", "brand")
+        self.brand_label = label(app_title(), "brand")
         wordmark.addWidget(self.brand_label)
         header.addLayout(wordmark)
         header.addStretch(1)
@@ -415,7 +416,8 @@ class MainWindow(StudioShell, QMainWindow):
     def _runtime_model(self):
         return self._active_values.get("AI_MODEL", self.model.currentText()) if self._running_gui else self.model.currentText()
 
-    def _test_snapshot(self, models, question, sender, login, profile_index, *, prompt_override=None):
+    def _test_snapshot(self, models, question, sender, login, profile_index, *, prompt_override=None,
+                       recent_context="", use_knowledge=True):
         # Only the key may come from saved settings. All drafts come from widgets.
         auth = self._test_credentials()
         if self.profiles_editor.load_error:
@@ -425,10 +427,17 @@ class MainWindow(StudioShell, QMainWindow):
             if profile_index is not None and 0 <= profile_index < len(self.profiles_editor.rows):
                 profile = deepcopy(self.profiles_editor.rows[profile_index])
         prompt = self.prompt.toPlainText() if prompt_override is None else prompt_override
+        knowledge = None
+        if use_knowledge:
+            try:
+                knowledge = validate_document(self.local_context_page.raw_document())
+            except ValueError as exc:
+                raise ValueError(f"Проверьте черновик в «Знаниях канала». {exc}") from None
         with policy_scope(self.safety_page.store):
             return make_snapshot(auth, models, question, prompt, sender,
                                  login, profile, read_test_memory(self._root),
-                                 profiles=deepcopy(self.profiles_editor.rows))
+                                 profiles=deepcopy(self.profiles_editor.rows),
+                                 local_context=knowledge, recent_context=recent_context)
 
     def _test_security(self):
         self.testing_page.open_diagnostic()
@@ -801,7 +810,7 @@ class MainWindow(StudioShell, QMainWindow):
         self.questions_label.setText("0")
         self.answers_label.setText("0")
         self.log.clear()
-        self.log.appendPlainText("Запускаю бота…")
+        self.log.appendPlainText(f"Запускаю {app_title()}…")
         self._set_status("Запускается…", "starting")
         self._set_running(True)
         self.process.setWorkingDirectory(str(self._root))

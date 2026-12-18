@@ -8,6 +8,12 @@ import app_version
 
 
 class AppVersionTests(unittest.TestCase):
+    def test_title_shows_version_only_before_one(self):
+        self.assertEqual(app_version.app_title(), "Twitch AI Bot v0.9.0")
+        for version in ("1.0.0", "2.0.0"):
+            with patch.object(app_version, "VERSION", version):
+                self.assertEqual(app_version.app_title(), "Twitch AI Bot")
+
     def test_source_without_git_and_packaged_without_metadata_have_fallbacks(self):
         with patch("app_version.Path.read_text", side_effect=FileNotFoundError), \
                 patch("app_version.subprocess.run", side_effect=OSError):
@@ -28,6 +34,6 @@ class AppVersionTests(unittest.TestCase):
         stream = io.StringIO()
         with patch("app_version.build_id", return_value="abcdef0"), patch("sys.stdout", stream):
             app_version.log_startup()
-        self.assertEqual(app_version.VERSION, "0.8.1")
+        self.assertEqual(app_version.VERSION, "0.9.0")
         self.assertIn(f"version={app_version.VERSION} commit=abcdef0", stream.getvalue())
         self.assertRegex(stream.getvalue(), r"started_at=\d{4}-\d\d-\d\dT.*\+00:00 log_timezone=UTC")

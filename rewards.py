@@ -21,6 +21,7 @@ from ai_client import http_error_detail
 API_URL = "https://api.twitch.tv/helix"
 WEBSOCKET_URL = "wss://eventsub.wss.twitch.tv/ws"
 REWARD_TITLE = "Вопрос ИИ"
+REDEMPTION_CACHE_LIMIT = 1000
 
 
 class SubscriptionRevokedError(RuntimeError):
@@ -116,7 +117,7 @@ class RewardListener:
     def _remember_redemption(self, redemption_id: str) -> bool:
         if redemption_id in self.seen_ids:
             return False
-        if len(self.recent_ids) >= 1000:
+        if len(self.recent_ids) >= REDEMPTION_CACHE_LIMIT:
             self.seen_ids.remove(self.recent_ids.popleft())
         self.recent_ids.append(redemption_id)
         self.seen_ids.add(redemption_id)

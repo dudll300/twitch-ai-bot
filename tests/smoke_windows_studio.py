@@ -107,6 +107,14 @@ def main():
             assert (root / ".env").read_bytes() == before_env
             assert (root / "profiles.json").read_bytes() == before_profiles
             assert window._pending_restart
+            for size in (QSize(800, 480), QSize(1240, 860)):
+                window.resize(size)
+                app.processEvents()
+                assert window.size() == size
+                assert window.restart_button.isVisible() and window.stop_button.isVisible()
+                for widget in (window.brand_label, window.restart_button, window.stop_button):
+                    assert window.rect().contains(widget.mapTo(window, widget.rect().bottomRight()))
+                assert window.brand_label.width() >= window.brand_label.fontMetrics().horizontalAdvance(gui.app_title())
             window.autonomous_page.autonomous_prompt.setPlainText("Самостоятельный черновик")
             with patch.object(gui, "russian_question", return_value=QMessageBox.Cancel) as question:
                 window.close()

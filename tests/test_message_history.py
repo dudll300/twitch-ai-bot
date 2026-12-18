@@ -29,6 +29,44 @@ class StorageTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_redemption_legacy_read_is_read_only_until_first_write(self):
+        record = self.store.add("reward", "error", question="Старый вопрос")
+        with closing(sqlite3.connect(self.store.path)) as conn:
+            if "redemption_id" in {r[1] for r in conn.execute("PRAGMA table_info(records)")}:
+                conn.execute("ALTER TABLE records DROP COLUMN redemption_id")
+        before = self.store.path.read_bytes()
+        reopened = MessageHistory(self.root)
+        self.assertEqual(reopened.page(status="refund_check")["rows"][0]["redemption_id"], "")
+        self.assertEqual(reopened.detail(record)["redemption_id"], "")
+        self.assertEqual(reopened.sessions()[0]["count"], 1)
+        self.assertEqual(reopened.recent_redemption_ids(), [])
+        self.assertEqual(self.store.path.read_bytes(), before)
+        reopened.update(record, "cancelled", redemption_id="old-id")
+        self.assertEqual(reopened.detail(record)["redemption_id"], "old-id")
+        self.assertEqual(reopened.page(search="old-id")["rows"][0]["question"], "Старый вопрос")
+
+    def test_refund_check_only_includes_rewards_with_uncertain_delivery(self):
+        expected = {"error", "send_error", "generated", "generating", "skipped", "cancelled"}
+        for status in expected | {"sent", "rejected"}:
+            self.store.add("reward", status, redemption_id=status)
+            self.store.add("autonomous", status)
+        rows = self.store.page(status="refund_check")["rows"]
+        self.assertCountEqual([row["redemption_id"] for row in rows], expected)
+        self.assertEqual(self.store.page(kind="autonomous", status="refund_check")["rows"], [])
+
+    def test_restart_recovers_unique_ids_in_eviction_order_including_failed_sends(self):
+        for status, value in (("skipped", "retry"), ("sent", "first"), ("sent", "retry"),
+                              ("send_error", "unknown"), ("sent", "")):
+            self.store.add("reward", status, redemption_id=value)
+        self.assertEqual(self.store.recent_redemption_ids(limit=2), ["retry", "unknown"])
+        with patch.object(bot, "ROOT", self.root):
+            instance = bot.Bot({"AI_MODEL": "model"})
+        try:
+            self.assertEqual(list(instance.recent_redemptions), ["first", "retry", "unknown"])
+            self.assertEqual(instance.seen_redemptions, {"first", "retry", "unknown"})
+        finally:
+            instance.autonomous.close()
+
     def test_session_provenance_is_lazy_and_unique_across_writes_and_reopen(self):
         with patch("app_version.build_id", side_effect=["abcdef0", "0123456"]) as build:
             first = MessageHistory(self.root, clock=lambda: 100.)
@@ -167,6 +205,30 @@ class RewardHistoryTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    async def test_eventsub_replay_after_restart_never_requeues_uncertain_send(self):
+        redemption_id = "f762fa29-13ad-4910-9cbd-139651584124"
+        self.instance.history.add("reward", "send_error", redemption_id=redemption_id)
+        cfg = dict(self.instance.cfg, TWITCH_CLIENT_ID="client", TWITCH_BOT_NAME="bot",
+                   TWITCH_REWARD_TITLE="Вопрос")
+
+        async def replay(listener):
+            listener.on_question = AsyncMock()
+            await listener.handle_notification({"event": {
+                "id": redemption_id, "reward": {"title": "Вопрос"},
+                "user_login": "viewer", "user_id": "123", "user_input": "Вопрос"}})
+            listener.on_question.assert_not_awaited()
+            raise ConnectionAbortedError("offline fixture")
+
+        with patch.object(bot, "ROOT", self.root), patch.object(bot, "get_access_token", return_value="token"), \
+                patch.object(bot.RewardListener, "prepare", replay), patch.object(bot.asyncio, "open_connection") as irc:
+            restarted = bot.Bot(cfg)
+            try:
+                with self.assertRaisesRegex(ConnectionAbortedError, "offline fixture"):
+                    await restarted.connection()
+                irc.assert_not_called()
+            finally:
+                restarted.autonomous.close()
+
     async def work(self, *, read=True):
         queue = asyncio.Queue()
         queue.put_nowait(("viewer", "123", "Question", "redemption"))
@@ -192,10 +254,18 @@ class RewardHistoryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "call_ai", return_value="Unsent answer"), patch("builtins.print"):
             rows = await self.work()
         self.assertEqual(rows[0]["status"], "send_error")
+        self.assertEqual(rows[0]["redemption_id"], "redemption")
         self.assertEqual(rows[0]["answer"], "Unsent answer")
         self.assertEqual(rows[0]["sent_text"], "")
         self.assertNotIn("private-key", rows[0]["reason"])
         self.assertEqual(self.instance.histories, {})
+
+    async def test_unconfirmed_delivery_does_not_send_another_message(self):
+        self.instance.say.side_effect = [ConnectionResetError("uncertain"), None]
+        with patch.object(bot, "call_ai", return_value="Answer"), patch("builtins.print"):
+            rows = await self.work()
+        self.instance.say.assert_awaited_once()
+        self.assertEqual(rows[0]["status"], "send_error")
 
     async def test_ai_error_retains_question_and_successful_service_notice(self):
         with patch.object(bot, "call_ai", side_effect=RuntimeError("Unavailable")), patch("builtins.print"):
@@ -237,6 +307,8 @@ class RewardHistoryTests(unittest.IsolatedAsyncioTestCase):
             rows = await self.work()
         self.assertEqual([(row["answer"], row["status"]) for row in rows],
                          [("Replacement", "sent"), ("First candidate", "skipped")])
+        self.assertEqual([row["redemption_id"] for row in rows], ["redemption", "redemption"])
+        self.assertEqual(self.instance.history.page(status="refund_check")["rows"], [])
         self.assertEqual(self.instance.histories["123"][0][1], "Replacement")
 
     async def test_logging_failure_does_not_change_delivery_or_ai_memory(self):

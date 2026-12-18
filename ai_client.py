@@ -311,29 +311,31 @@ def call_ai(cfg: dict[str, str], user: str, question: str,
                               local_bundle=local_bundle, recent_context=recent_context, history_times=history_times,
                                history_recipients=history_recipients)
     exact_model = model or cfg["AI_MODEL"]
+    return send_messages(cfg, exact_model, messages, before_request=before_request,
+                         local_bundle=local_bundle, reject_local_service=reject_local_service)
+
+
+def send_messages(cfg: dict[str, str], model: str, messages: list[dict], *, before_request=None,
+                  local_bundle=None, reject_local_service=False) -> str:
+    """Run one exact model and decode the same reply protocol for live and test prompts."""
     if not usable_local_bundle(local_bundle):
+        content = request_completion(cfg, model, messages, request_stage="generator", before_request=before_request)
         if reject_local_service:
-            return _plain_local_reply(request_completion(cfg, exact_model, messages, request_stage="generator",
-                                                       before_request=before_request), cfg["AI_API_KEY"])
-        return send_messages(cfg, exact_model, messages, before_request=before_request)
+            return _plain_local_reply(content, cfg["AI_API_KEY"])
+        check_candidate_source(content)
+        answer = clean_text(redact_secret(content, cfg["AI_API_KEY"]), ANSWER_MAX_CHARS)
+        if not answer:
+            raise TemporaryAIError("AI API вернул пустой ответ")
+        return answer
     if not local_bundle.candidate_ids:
-        content = request_completion(cfg, exact_model, messages, request_stage="generator", before_request=before_request)
+        content = request_completion(cfg, model, messages, request_stage="generator", before_request=before_request)
         return _plain_local_reply(content, cfg["AI_API_KEY"], local_bundle)
     try:
-        content = request_completion(cfg, exact_model, messages, reject_truncated=True, request_stage="generator",
+        content = request_completion(cfg, model, messages, reject_truncated=True, request_stage="generator",
                                      before_request=before_request)
     except TruncatedAIError:
         raise LocalResultError("AI API обрезал ответ с локальным контекстом; результат отклонён.") from None
     return parse_local_reply(content, local_bundle, api_key=cfg["AI_API_KEY"])
-
-
-def send_messages(cfg: dict[str, str], model: str, messages: list[dict], *, before_request=None) -> str:
-    content = request_completion(cfg, model, messages, request_stage="generator", before_request=before_request)
-    check_candidate_source(content)
-    answer = clean_text(redact_secret(content, cfg["AI_API_KEY"]), ANSWER_MAX_CHARS)
-    if not answer:
-        raise TemporaryAIError("AI API вернул пустой ответ")
-    return answer
 
 
 def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,

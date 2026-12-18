@@ -11,9 +11,10 @@ from pathlib import Path
 from ai_client import (AI_REQUEST_TIMEOUT_SECONDS, build_messages, clean_question, clean_text,
                        http_error_detail, redact_secret, send_messages)
 from configuration import normalize
+from local_context import LocalBundle, LocalSnapshot, prepare_context
 from memory import context_for, load_memory
 from paths import resource_path
-from profiles import REWARD_BLOCKED_REFUSAL, prompt_for, reward_is_blocked, validate_profiles
+from profiles import REWARD_BLOCKED_REFUSAL, profile_for, prompt_for, reward_is_blocked, validate_profiles
 from privacy import check_question
 from viewer_recognition import related_context
 from reply_rules import ANSWER_MAX_CHARS, QUESTION_MAX_CHARS, upgrade_generated_prompt
@@ -100,11 +101,46 @@ class TestSnapshot:
     context: str
     policy: object = field(default_factory=current_policy)
     policy_store: object = field(default_factory=lambda: policy_binding()[0], repr=False)
+    local_bundle: LocalBundle | None = field(default=None, repr=False)
+
+
+def _synthetic_dialogue(text, api_key):
+    """Accept only quoted viewer/bot turns. Check the original before cropping."""
+    if not text.strip():
+        return []
+    check_question(text)
+    turns = []
+    for line in text.splitlines()[-20:]:
+        speaker, separator, body = line.partition(":")
+        speaker = speaker.strip().casefold()
+        if not separator or speaker not in ("зритель", "бот"):
+            body, speaker = line, "зритель"
+        check_question(body)
+        assistant = speaker == "бот"
+        body = clean_text(redact_secret(body, api_key), ANSWER_MAX_CHARS if assistant else QUESTION_MAX_CHARS)
+        if body:
+            check_question(body)
+            turns.append(("assistant" if assistant else "user", body))
+    return turns
+
+
+def _knowledge_description(bundle):
+    if bundle and bundle.error:
+        return "не применены. " + bundle.error
+    if not bundle or not bundle.has_context:
+        return "не применены"
+    parts = []
+    if bundle.direct:
+        parts.append("напрямую: " + ", ".join(card.name for card in bundle.direct))
+    if bundle.creative:
+        parts.append("творческие кандидаты: " + ", ".join(card.name for card in bundle.creative))
+    return "\n".join(parts)
 
 
 def make_snapshot(auth: Credentials, models: list[str], question: str, prompt: str,
                   sender: str, login: str = "", profile: dict | None = None,
-                  memory_data: dict | None = None, profiles: list[dict] | None = None) -> TestSnapshot:
+                  memory_data: dict | None = None, profiles: list[dict] | None = None, *,
+                  local_context: LocalSnapshot | None = None, recent_context: str = "") -> TestSnapshot:
     model_ids = tuple(dict.fromkeys(normalize("AI_MODEL", model) for model in models))
     if not model_ids:
         raise ValueError("Выберите модель или добавьте её ID вручную.")
@@ -118,6 +154,7 @@ def make_snapshot(auth: Credentials, models: list[str], question: str, prompt: s
     if len(prompt) > 20000:
         raise ValueError("Общий промпт должен содержать не более 20 000 символов.")
     personal, user_id, sender_profile = "", "", None
+    sender_note = ""
     rows = validate_profiles(profiles or [], allow_empty_prompt=True)
     if sender == "profile":
         if profile is None:
@@ -139,6 +176,14 @@ def make_snapshot(auth: Credentials, models: list[str], question: str, prompt: s
         personal = prompt_for(rows, login, user_id)
     elif sender == "viewer":
         login = normalize("TWITCH_CHANNEL", login) if login.strip() else "test_viewer"
+        sender_profile = profile_for(rows, login)
+        personal = prompt_for(rows, login)
+        if sender_profile:
+            sender_note = f"Профиль найден по логину @{login}."
+            if not sender_profile["enabled"]:
+                sender_note += " Профиль отключён."
+        elif any(row["login"] == login and row["user_id"] for row in rows):
+            sender_note = f"Для @{login} нужен Twitch ID. Выберите «Зритель из профилей»."
     elif sender == "owner":
         # This is an explicit role, including when no channel/login is configured.
         login = normalize("TWITCH_CHANNEL", login) if login.strip() else ""
@@ -147,10 +192,20 @@ def make_snapshot(auth: Credentials, models: list[str], question: str, prompt: s
     if sender != "owner" and reward_is_blocked(rows, login, user_id):
         raise ValueError(REWARD_BLOCKED_REFUSAL)
     related = related_context(rows, question, memory_data, sender_profile=sender_profile)
+    dialogue = _synthetic_dialogue(recent_context, auth.api_key)
+    bundle = None
+    if local_context is not None:
+        scene = "\n".join([text for _, text in dialogue] + [question])
+        bundle = prepare_context(None, scene, snapshot=local_context, preview=True)
     messages = build_messages({"AI_PROMPT": prompt}, login, question, memory_data,
                               user_id, personal_prompt=personal,
                               sender_role="owner" if sender == "owner" else "viewer",
-                              viewer_context=related.prompt)
+                              viewer_context=related.prompt, local_bundle=bundle)
+    author = "Владелец канала" if sender == "owner" else "Зритель"
+    messages[-1:-1] = [{"role": role, "content": text if role == "assistant"
+                        else f"{author} {login} спрашивает: {text}"} for role, text in dialogue]
+    transcript = "\n".join(("Бот: " if role == "assistant" else "Зритель: ") + text
+                           for role, text in dialogue)
     # Derive the displayed context from exactly the messages sent to every model.
     note_text = context_for(memory_data, login, user_id) if memory_data is not None else ""
     channel_notes, viewer_notes = "не применены", "не применены"
@@ -164,7 +219,10 @@ def make_snapshot(auth: Credentials, models: list[str], question: str, prompt: s
             viewer_notes = describe(content["зритель"])
     context = "\n".join((
         "Общий промпт: " + (clean_text(redact_secret(prompt, auth.api_key), 220) if prompt else "пустой"),
-        "Личная инструкция: " + (clean_text(redact_secret(personal, auth.api_key), 220) if personal else "не применяется"),
+        "Личная инструкция: " + (clean_text(redact_secret(personal, auth.api_key), 220) if personal else "не применяется")
+        + ("\n" + sender_note if sender_note else ""),
+        "Знания канала: " + _knowledge_description(bundle),
+        "Синтетический диалог: " + ("\n" + transcript if transcript else "не задан"),
         "Заметки о канале: " + channel_notes,
         "Заметки о зрителе: " + viewer_notes,
         "Распознанные зрители и применённые профили:\n" + ("\n".join(
@@ -174,8 +232,8 @@ def make_snapshot(auth: Credentials, models: list[str], question: str, prompt: s
         "Защита личных данных: обязательна для всех моделей.",
         f"Вопрос ограничен {QUESTION_MAX_CHARS} символами, ответ — {ANSWER_MAX_CHARS}, как у бота.",
     ))
-    return TestSnapshot(auth, model_ids, tuple((m["role"], m["content"]) for m in messages),
-                        redact_secret(context, auth.api_key))
+    outbound = tuple((m["role"], redact_secret(m["content"], auth.api_key)) for m in messages)
+    return TestSnapshot(auth, model_ids, outbound, redact_secret(context, auth.api_key), local_bundle=bundle)
 
 
 @dataclass(frozen=True)
@@ -199,7 +257,8 @@ def _test_model(snapshot: TestSnapshot, model: str, *, cancelled=lambda: False) 
         if cancelled():
             return Result(model, 0, error="Проверка отменена.", safety_status="cancelled")
         answer = send_messages(snapshot.auth.config(), model,
-                               [{"role": role, "content": content} for role, content in snapshot.messages])
+                               [{"role": role, "content": content} for role, content in snapshot.messages],
+                               local_bundle=snapshot.local_bundle)
         review = review_candidate(snapshot.auth.config(), model, answer, kind="testing",
                                   context=snapshot.messages[-1][1], limit=ANSWER_MAX_CHARS,
                                   cancelled=cancelled)

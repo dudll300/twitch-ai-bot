@@ -37,7 +37,7 @@ def comparison_worker(snapshot, pending, output, cancel):
 
 
 from ui_widgets import StudioButton as QPushButton
-from ui_widgets import SegmentedControl, ResponsiveColumns
+from ui_widgets import SegmentedControl, ResponsiveColumns, ToggleSwitch
 from studio_rows import ModelChoiceDelegate
 
 class TestingPage(QWidget):
@@ -140,6 +140,33 @@ class TestingPage(QWidget):
         sender_layout.addWidget(self.login)
         self.sender_disclosure = Disclosure("Параметры отправителя", sender_panel)
         request_layout.addWidget(self.sender_disclosure)
+        scene = QWidget()
+        scene_layout = QVBoxLayout(scene)
+        scene_layout.setContentsMargins(0, 0, 0, 0)
+        scene_layout.setSpacing(10)
+        self.scenario = NoWheelComboBox()
+        self.scenario.addItem("Без истории диалога", "")
+        self.scenario.addItem("Продолжение прошлого ответа",
+                              "Зритель: Как пройти босса?\nБот: Попробуй уклониться перед ударом.")
+        self.scenario.addItem("Смена темы разговора",
+                              "Зритель: Как закончился матч?\nБот: Мы победили!\nЗритель: Теперь обсудим музыку.")
+        self.scenario.addItem("Проверка карточки знаний",
+                              "Зритель: Что означает «название карточки»?")
+        scene_layout.addWidget(field("Сценарий диалога", self.scenario))
+        self.recent_context = ScrollPlainTextEdit()
+        self.recent_context.setAccessibleName("Синтетический диалог")
+        self.recent_context.setPlaceholderText("Зритель: Реплика в чате\nБот: Предыдущий ответ")
+        self.recent_context.setFixedHeight(92)
+        scene_layout.addWidget(self.recent_context)
+        self.scenario.currentIndexChanged.connect(
+            lambda *_: self.recent_context.setPlainText(self.scenario.currentData()))
+        self.use_knowledge = ToggleSwitch("Учитывать знания канала")
+        self.use_knowledge.setChecked(True)
+        scene_layout.addWidget(self.use_knowledge)
+        scene_layout.addWidget(label("Тест учитывает последние 20 строк и черновики включённых карточек. "
+                                     "Реальный чат и лимиты эфира не используются.", "muted", True))
+        self.scene_disclosure = Disclosure("Контекст эфира (необязательно)", scene)
+        request_layout.addWidget(self.scene_disclosure)
         request_layout.addStretch()
 
         models, models_layout = card("Каталог моделей", "Выберите несколько моделей для сравнения")
@@ -410,7 +437,8 @@ class TestingPage(QWidget):
             self._timer.stop()
         for widget in (self.run_button, self.refresh_button, self.load_models_button, self.add_button, self.reset_button, self.manual,
                        self.models, self.sender, self.viewer, self.login, self.question,
-                       self.case_combo, self.restore_prompt_button):
+                       self.case_combo, self.restore_prompt_button, self.scenario,
+                       self.recent_context, self.use_knowledge):
             widget.setEnabled(not busy)
         self.run_button.setText("Получаем ответы…" if self._testing_busy else "Получить ответы")
         self.refresh_button.setText("Загрузка…" if self._catalog_busy else "Обновить список")
@@ -435,19 +463,21 @@ class TestingPage(QWidget):
         if self._testing_busy or self._catalog_busy or self._closed:
             return
         try:
-            kwargs = {"prompt_override": self.prompt_override} if self.prompt_override is not None else {}
             models = self._test_models()
             snapshot = self.get_snapshot(models, self.question.toPlainText(),
                                          self.sender.currentData(),
                                          self.login.text() if self.sender.currentData() == "viewer" else "",
-                                         self.viewer.currentData(), **kwargs)
+                                         self.viewer.currentData(), prompt_override=self.prompt_override,
+                                         recent_context=self.recent_context.toPlainText(),
+                                         use_knowledge=self.use_knowledge.isChecked())
         except (OSError, ValueError) as exc:
             self.status.setText(str(exc))
             return
         self._testing_busy = True
         self._remaining = len(snapshot.models)
         self._set_busy()
-        source = "Проверяемый промпт: временный вариант из генератора." if kwargs else "Проверяемый промпт: общий из «Поведения»."
+        source = ("Проверяемый промпт: временный вариант из генератора." if self.prompt_override is not None
+                  else "Проверяемый промпт: общий из «Поведения».")
         self.context.setText(source + "\n" + snapshot.context)
         while self.results_layout.count():
             widget = self.results_layout.takeAt(0).widget()

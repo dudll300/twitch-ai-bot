@@ -117,7 +117,7 @@ class SettingsTests(unittest.TestCase):
         router = bot.AIModelRouter()
         attempts = []
 
-        def unavailable(_cfg, _user, _question, _memory, _user_id, model, history):
+        def unavailable(_cfg, _user, _question, _memory, _user_id, model, history, before_request=None):
             attempts.append(model)
             raise bot.TemporaryAIError("HTTP 503")
 

@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QLineEdit, QListWidgetItem, QPushButton,
                               QSplitter, QVBoxLayout, QWidget, QApplication, QFrame, QMenu)
 
-from message_history import MessageHistory
+from message_history import MessageHistory, REFUND_STATUSES
 from studio_rows import OrbitRowDelegate
 from studio_icons import studio_icon
 from studio_surfaces import GlowSurface
@@ -180,7 +180,8 @@ class HistoryPage(GlowSurface):
         filter_layout.addLayout(search_row)
         self.status = NoWheelComboBox()
         for title, value in (("Все статусы", ""), ("Отправлено", "sent"), ("Предпросмотр", "preview"),
-                             ("Не отправлено", "not_sent"), ("Молчание", "silent"), ("Ошибки", "errors"), ("Отказы", "rejected")):
+                             ("Не отправлено", "not_sent"), ("Молчание", "silent"), ("Ошибки", "errors"),
+                             ("Отказы", "rejected"), ("Проверить возврат", "refund_check")):
             self.status.addItem(title, value)
         self.status.setAccessibleName("Результат ответа")
         self.status_chips = []
@@ -239,7 +240,7 @@ class HistoryPage(GlowSurface):
         self.status_menu_button.setIcon(studio_icon("sliders", size=16))
         self.status_menu_button.setProperty("variant", "quiet")
         self.status_menu_button.setAccessibleName("Все статусы истории")
-        self.status_menu_button.setToolTip("Все статусы: молчание, ошибки, отказы и другие")
+        self.status_menu_button.setToolTip("Все статусы, включая «Проверить возврат»")
         self.status_menu_button.setFixedSize(30, 30)
         self.status_menu_button.clicked.connect(lambda: status_menu.popup(self.status_menu_button.mapToGlobal(self.status_menu_button.rect().bottomLeft())))
         left_layout.outer.itemAt(0).widget().layout().itemAt(0).layout().addWidget(self.status_menu_button)
@@ -634,9 +635,17 @@ class HistoryPage(GlowSurface):
         self.badge.style().unpolish(self.badge)
         self.badge.style().polish(self.badge)
         source = "Ответ на награду" if row["kind"] == "reward" else "Самостоятельная реплика"
-        self.meta.setText(" · ".join(part for part in (timestamp(row["created"]), source,
+        metadata = " · ".join(part for part in (timestamp(row["created"]), source,
             "#" + row["channel"] if row["channel"] else "", "@" + row["viewer"] if row["viewer"] else "",
-            row["model"]) if part))
+            row["model"]) if part)
+        if row["kind"] == "reward":
+            if row.get("redemption_id"):
+                metadata += "\nНаграда: " + row["redemption_id"]
+            if row["status"] in REFUND_STATUSES:
+                if row["status"] == "send_error":
+                    metadata += "\nДоставка в Twitch не подтверждена. Автоматический повтор не выполняется."
+                metadata += "\nПроверьте в Twitch, нужен ли возврат баллов за эту награду."
+        self.meta.setText(metadata)
         self.reason.setText(REASONS.get(row["reason"], row["reason"]))
         has_question = bool(row["question"])
         self.question_label.setVisible(has_question)

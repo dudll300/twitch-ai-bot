@@ -8,7 +8,11 @@ import subprocess
 import sys
 
 
-VERSION = "0.8.1"
+VERSION = "0.9.0"
+
+
+def app_title():
+    return f"Twitch AI Bot v{VERSION}" if VERSION.startswith("0.") else "Twitch AI Bot"
 
 
 def build_id():

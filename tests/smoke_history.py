@@ -154,6 +154,18 @@ def main():
         page.status.setCurrentIndex(4)
         wait_for(lambda: not page._loading and page.entries.count() == 1 and page._detail_id == silent, "Silent filter failed")
         assert page.context_card.isHidden()
+        failed = store.add("reward", "send_error", redemption_id="abc-123", question="Потерянный ответ")
+        page.kind.setCurrentIndex(0)
+        index = page.status.findData("refund_check")
+        assert index >= 0 and page._status_actions[index].text() == "Проверить возврат"
+        assert len(page.status_chips) == 6
+        page._status_actions[index].trigger()
+        wait_for(lambda: not page._loading and page.entries.count() == 1 and page._detail_id == failed,
+                 "Refund filter did not show the failed reward")
+        assert "Награда: abc-123" in page.meta.text()
+        assert "возврат баллов" in page.meta.text()
+        assert "Доставка в Twitch не подтверждена" in page.meta.text()
+        assert "Автоматический повтор не выполняется" in page.meta.text()
         assert not (root / ".env").exists()
         assert not (root / ".twitch_token.json").exists()
         window.close()
