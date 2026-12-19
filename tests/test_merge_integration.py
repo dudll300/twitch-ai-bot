@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import ai_client
 import bot
+from reward_worker import REWARD_TIMEOUT, run_reward_worker
 from runtime_events import PREFIX, RuntimeState, UiEventEmitter, emit_ui, install_ui_events
 import worker
 
@@ -189,18 +190,18 @@ class BotTelemetryTests(unittest.IsolatedAsyncioTestCase):
             return fixture
         def generate(*args, **kwargs):
             started.set()
-            release.wait(5)
+            release.wait(REWARD_TIMEOUT * 2)
             return 'Попробуй другую тактику.'
         with patch.object(bot, 'get_access_token', return_value='fixture'), patch.object(
                 bot, 'RewardListener', side_effect=listener), patch.object(bot.asyncio, 'open_connection',
                 return_value=(reader, writer)), patch.object(bot, 'call_ai', side_effect=generate) as api:
             task = asyncio.create_task(self.instance.connection())
             try:
-                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                self.assertTrue(await asyncio.to_thread(started.wait, REWARD_TIMEOUT))
                 reader.feed_data(b'@target-user-id=123 :tmi.twitch.tv CLEARCHAT #channel :viewer\r\nPING :sync\r\n')
-                await asyncio.wait_for(acknowledged.wait(), 3)
+                await asyncio.wait_for(acknowledged.wait(), REWARD_TIMEOUT)
                 release.set()
-                await asyncio.wait_for(sent.wait(), 6)
+                await asyncio.wait_for(sent.wait(), REWARD_TIMEOUT)
                 self.assertNotIn('123', self.instance.histories)
                 self.assertEqual(api.call_count, 2)
                 self.assertEqual(sum(call.args[0].startswith(b'PRIVMSG') for call in writer.write.call_args_list), 1)
@@ -209,7 +210,7 @@ class BotTelemetryTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 reader.feed_eof()
-                await asyncio.wait_for(task, 3)
+                await asyncio.wait_for(task, REWARD_TIMEOUT)
 
     async def test_reward_keeps_one_completion_local_review_and_one_set_of_publication_events(self):
         queue = asyncio.Queue()
@@ -217,12 +218,7 @@ class BotTelemetryTests(unittest.IsolatedAsyncioTestCase):
         payload = {"choices": [{"message": {"content": "Эта игра опять решила проверить нервы."}}]}
         self.instance.say = AsyncMock()
         with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as http:
-            task = asyncio.create_task(self.instance.worker(None, queue))
-            try:
-                await asyncio.wait_for(queue.join(), 3)
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            await run_reward_worker(self.instance, None, queue)
         self.assertEqual(http.call_count, 1)  # No semantic AI review for rewards.
         self.instance.say.assert_awaited_once()
         runtime = events(self.lines)

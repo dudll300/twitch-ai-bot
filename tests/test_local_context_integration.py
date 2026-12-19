@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import autonomous as auto
 import bot
+from reward_worker import run_reward_worker
 from local_context import (DOCUMENT_NAME, LocalCard, LocalContextManager, LocalReply,
                            LocalResultError, LocalSettings, LocalSnapshot, save_document)
 from participation import ContextDecision, Decision, RequestCancelled
@@ -114,12 +115,7 @@ class ContextIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def run_worker(self):
         queue = asyncio.Queue()
         queue.put_nowait(("viewer", "123", "Как пройти босса?", "reward-id"))
-        task = asyncio.create_task(self.bot.worker(self.writer, queue))
-        try:
-            await asyncio.wait_for(queue.join(), 3)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await run_reward_worker(self.bot, self.writer, queue)
 
     async def test_reward_live_disable_restores_plain_answer_once_without_metadata_in_history(self):
         calls = []

@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import autonomous as auto
 import bot
+from reward_worker import run_reward_worker
 from irc import moderation_event
 from local_context import DOCUMENT_NAME, LocalCard, LocalReply, LocalSettings, LocalSnapshot, save_document
 from participation import Decision, RequestCancelled
@@ -393,12 +394,7 @@ class PublicationIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def worker(self):
         queue = asyncio.Queue()
         queue.put_nowait(("viewer", "1", "Как пройти босса?", "redeem"))
-        task = asyncio.create_task(self.bot.worker(self.writer, queue))
-        try:
-            await asyncio.wait_for(queue.join(), 3)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await run_reward_worker(self.bot, self.writer, queue)
 
     async def test_cancel_during_rate_limit_stops_write(self):
         delivery = bot.RewardDelivery('viewer', '1')

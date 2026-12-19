@@ -15,6 +15,7 @@ from concurrent.futures import Future
 import ai_client
 import autonomous as auto
 import bot
+from reward_worker import run_reward_worker
 import testing
 from participation import parse_decision, Decision
 from message_history import MessageHistory
@@ -284,12 +285,7 @@ class RuntimePolicyTests(unittest.IsolatedAsyncioTestCase):
     async def reward(self):
         queue = asyncio.Queue()
         queue.put_nowait(('viewer', '1', 'Привет', 'redeem'))
-        task = asyncio.create_task(self.instance.worker(self.writer, queue))
-        try:
-            await asyncio.wait_for(queue.join(), 4)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await run_reward_worker(self.instance, self.writer, queue)
 
     async def test_live_apply_allowlist_reward_and_real_fallback_without_reviewer(self):
         self.store.apply(SafetySettings(link_mode='allow_domains', allowed_domains=('twitch.tv',)))

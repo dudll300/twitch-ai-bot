@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import bot
+from reward_worker import run_reward_worker
 import memory
 import start
 import twitch_auth
@@ -82,10 +83,7 @@ class BotTests(unittest.TestCase):
             for index in range(12):
                 queue.put_nowait(("one", "1", f"Вопрос {index}", str(index)))
             queue.put_nowait(("two", "2", "Другой вопрос", "other"))
-            task = asyncio.create_task(instance.worker(None, queue))
-            await asyncio.wait_for(queue.join(), timeout=3)
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await run_reward_worker(instance, None, queue)
             self.assertEqual(len(instance.histories["1"]), 10)
             self.assertEqual(instance.histories["1"][0], ("Вопрос 2", "OK"))
             self.assertEqual(calls[11][1][0], ("Вопрос 1", "OK"))

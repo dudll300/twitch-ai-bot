@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import autonomous
 import app_version
 import bot
+from reward_worker import REWARD_TIMEOUT, run_reward_worker
 from local_context import LocalResultError
 from message_history import HistoryReadError, MessageHistory
 from participation import Plan
@@ -250,12 +251,7 @@ class RewardHistoryTests(unittest.IsolatedAsyncioTestCase):
     async def work(self, *, read=True):
         queue = asyncio.Queue()
         queue.put_nowait(("viewer", "123", "Question", "redemption"))
-        task = asyncio.create_task(self.instance.worker(None, queue))
-        try:
-            await asyncio.wait_for(queue.join(), 3)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await run_reward_worker(self.instance, None, queue)
         return self.instance.history.page()["rows"] if read else None
 
     async def test_reward_keeps_question_exact_fallback_model_and_actual_sent_text(self):
@@ -294,27 +290,30 @@ class RewardHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.instance.histories, {})
 
     async def test_cancelled_worker_does_not_retain_unreviewed_late_generation(self):
-        started, release, finished = Event(), Event(), Event()
+        started, release = Event(), Event()
+
         def reply(*args, **kwargs):
             started.set()
-            release.wait(2)
-            finished.set()
+            release.wait(REWARD_TIMEOUT * 2)
             return "Late answer"
+
         queue = asyncio.Queue()
         queue.put_nowait(("viewer", "123", "Question", "redemption"))
         with patch.object(bot, "call_ai", side_effect=reply), patch("builtins.print"):
             task = asyncio.create_task(self.instance.worker(None, queue))
-            self.assertTrue(await asyncio.to_thread(started.wait, 2))
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            release.set()
-            await asyncio.to_thread(finished.wait, 2)
-            # Join the history callback before removing its temporary database.
-            for _ in range(100):
-                rows = self.instance.history.page()["rows"]
-                if rows and rows[0]["status"] == "cancelled" and rows[0]["model"] == "primary":
-                    break
-                await asyncio.sleep(.01)
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, REWARD_TIMEOUT))
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                # The cancelled to_thread call can still be running. Join it before
+                # inspecting the journal or removing the temporary database.
+                await asyncio.get_running_loop().shutdown_default_executor()
+        rows = self.instance.history.page()["rows"]
         self.assertEqual(rows[0]["status"], "cancelled")
         self.assertEqual(rows[0]["answer"], "")
         self.instance.say.assert_not_awaited()
@@ -325,6 +324,7 @@ class RewardHistoryTests(unittest.IsolatedAsyncioTestCase):
             rows = await self.work()
         self.assertEqual([(row["answer"], row["status"]) for row in rows],
                          [("Replacement", "sent"), ("First candidate", "skipped")])
+        self.assertEqual([row["sent_text"] for row in rows], ["@viewer Replacement", ""])
         self.assertEqual([row["redemption_id"] for row in rows], ["redemption", "redemption"])
         self.assertEqual(self.instance.history.page(status="refund_check")["rows"], [])
         self.assertEqual(self.instance.histories["123"][0][1], "Replacement")

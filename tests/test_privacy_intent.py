@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import ai_client
 import autonomous
 import bot
+from reward_worker import run_reward_worker
 import privacy
 import safety
 import testing
@@ -182,12 +183,7 @@ class RewardIntentTests(unittest.IsolatedAsyncioTestCase):
     async def reward(self, question):
         queue = asyncio.Queue()
         queue.put_nowait(("viewer", "1", question, "redeem"))
-        task = asyncio.create_task(self.instance.worker(self.writer, queue))
-        try:
-            await asyncio.wait_for(queue.join(), 3)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await run_reward_worker(self.instance, self.writer, queue)
 
     async def test_safe_questions_publish_exact_text_with_only_generation(self):
         for question in CONFIRMED:

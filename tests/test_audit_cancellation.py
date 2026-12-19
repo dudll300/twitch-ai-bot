@@ -11,6 +11,7 @@ import urllib.error
 
 import ai_client
 import bot
+from reward_worker import REWARD_TIMEOUT
 from participation import RequestCancelled
 from test_autonomous_privacy_regression import CFG, response
 
@@ -31,7 +32,7 @@ class RewardCancellationTests(unittest.IsolatedAsyncioTestCase):
                     models.append(json.loads(request.data)["model"])
                     if len(models) == 1:
                         started.set()
-                        if not release.wait(5):
+                        if not release.wait(REWARD_TIMEOUT * 2):
                             raise AssertionError("Test did not release the primary request")
                         raise urllib.error.URLError("synthetic disconnect")
                     return response("Запасной ответ")
@@ -48,11 +49,11 @@ class RewardCancellationTests(unittest.IsolatedAsyncioTestCase):
                         instance.ai_router, "ask", side_effect=observe):
                     task = asyncio.create_task(instance.worker(writer, queue))
                     try:
-                        self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                        self.assertTrue(await asyncio.to_thread(started.wait, REWARD_TIMEOUT))
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
                         release.set()
-                        self.assertTrue(await asyncio.to_thread(finished.wait, 3))
+                        self.assertTrue(await asyncio.to_thread(finished.wait, REWARD_TIMEOUT))
                     finally:
                         release.set()
                         task.cancel()
