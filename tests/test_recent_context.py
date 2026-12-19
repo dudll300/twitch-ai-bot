@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import ai_client
 import autonomous
 import bot
+from reward_worker import run_reward_worker
 from message_history import MessageHistory
 from recent_context import PERSONAL_REPLY_SECONDS, for_reward, recent_personal_replies
 from safety_fakes import stub_reviews
@@ -193,10 +194,7 @@ class RewardRequestIntegrationTests(unittest.IsolatedAsyncioTestCase):
             payloads.append(json.loads(request.data))
             return io.BytesIO(json.dumps({"choices": [{"message": {"content": "Ответ на продолжение"}}]}).encode())
         with patch("bot.time.time", return_value=10000), patch("ai_client.urllib.request.urlopen", side_effect=http):
-            task = asyncio.create_task(self.instance.worker(None, queue))
-            await asyncio.wait_for(queue.join(), 5)
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await run_reward_worker(self.instance, None, queue)
         return payloads[0]["messages"]
 
     def seed(self, viewer="viewer", viewer_id="123"):

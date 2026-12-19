@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import autonomous as auto
 import bot
+from reward_worker import run_reward_worker
 from participation import Plan
 
 
@@ -696,14 +697,11 @@ class PriorityTests(unittest.IsolatedAsyncioTestCase):
             instance.say = AsyncMock()
             queue = asyncio.Queue()
             queue.put_nowait(("viewer", "123", "Вопрос", "reward"))
-            task = asyncio.create_task(instance.worker(None, queue))
             try:
-                await asyncio.wait_for(queue.join(), 1)
+                await run_reward_worker(instance, None, queue)
                 self.assertEqual(instance.say.await_args.args, (None, "@viewer Платный ответ"))
                 self.assertTrue(instance.say.await_args.kwargs["approval"].allowed)
                 self.assertFalse(future.done())
             finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
                 instance.autonomous.close()
                 await asyncio.get_running_loop().shutdown_default_executor()

@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import ai_client
 import autonomous
 import bot
+from reward_worker import run_reward_worker
 from message_history import MessageHistory
 from reward_context import capture_reward_context, PUBLIC_CONTEXT_LIMIT
 from reply_rules import CONTENT_SAFETY_RULE
@@ -191,12 +192,7 @@ class RewardLocalPublicationTests(unittest.IsolatedAsyncioTestCase):
                 raise review
             return review() if callable(review) else fixtures.response(review or dict(allowed=True, reasons=[]))
         with patch('bot.time.time', return_value=10000), patch('urllib.request.urlopen', side_effect=http) as network:
-            task = asyncio.create_task(self.instance.worker(self.writer, queue))
-            try:
-                await asyncio.wait_for(queue.join(), 5)
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            await run_reward_worker(self.instance, self.writer, queue)
         detail = self.instance.history.detail(self.instance.history.page(kind='reward')['rows'][0]['id'])
         return network, detail, self.instance.history.safety_recent()[0]
 

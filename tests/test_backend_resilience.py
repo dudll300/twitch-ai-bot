@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import ai_client
 import autonomous
 import bot
+from reward_worker import wait_for_rewards
 import rewards
 import testing
 
@@ -117,14 +118,14 @@ class BackendResilienceTests(unittest.TestCase):
             try:
                 for user_id in ("1", "2", "1", "3"):
                     queue.put_nowait(("viewer" + user_id, user_id, "Question", user_id))
-                    await asyncio.wait_for(queue.join(), 2)
+                    await wait_for_rewards(queue, task)
                 self.assertEqual(set(instance.histories), {"1", "3"})
                 self.assertEqual(len(instance.histories["1"]), 2)
                 async def failed_send(*args, **kwargs):
                     raise ConnectionResetError()
                 instance.say = failed_send
                 queue.put_nowait(("viewer4", "4", "Unsent", "4"))
-                await asyncio.wait_for(queue.join(), 2)
+                await wait_for_rewards(queue, task)
                 self.assertEqual(set(instance.histories), {"1", "3"})
                 self.assertEqual(instance.autonomous.remember_reply.call_count, 4)
             finally:

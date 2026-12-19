@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import ai_client
 import autonomous
 import bot
+from reward_worker import run_reward_worker
 import participation
 import privacy
 import prompt_builder
@@ -174,10 +175,7 @@ class RefusalWorkerTests(unittest.IsolatedAsyncioTestCase):
             queue = asyncio.Queue()
             queue.put_nowait(("viewer", "123", question, "reward"))
             with patch.object(bot, "call_ai", side_effect=generated_error, return_value="Answer") as ai:
-                task = asyncio.create_task(instance.worker(None, queue))
-                await asyncio.wait_for(queue.join(), 3)
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                await run_reward_worker(instance, None, queue)
             row = instance.history.detail(instance.history.page()["rows"][0]["id"])
             self.assertEqual(row["status"], "rejected")
             self.assertEqual(instance.histories, {})
