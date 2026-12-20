@@ -65,6 +65,32 @@ class ParticipationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 part.parse_decision(encoded(replace(part.Decision("silent"), **change)), 220)
 
+    def test_question_is_not_an_autonomous_reply_reason(self):
+        with self.assertRaises(ValueError):
+            part.parse_decision(encoded(replace(self.decision, reason='question')), 220)
+        with self.assertRaises(part.PlanSchemaError):
+            part.parse_plan(encoded(part.Plan('reply', (1,), (1,), 'viewer', 'question', 'Уточнить')))
+
+    def test_v2_can_derive_omitted_conversation_from_verified_links_only(self):
+        data = dict(version=2, action='reply', basis=[2], target='other', reason='reaction',
+                    topic='победа', intent='поддержать', links=[
+                        dict(source=1, target=2, kind='continuation', evidence='получилось')])
+        plan = part.parse_plan(json.dumps(data))
+        part.check_plan(plan, self.rows, {2})
+        self.assertEqual(set(plan.conversation), {1, 2})
+        for explicit in (None, [], '1,2', [2]):
+            with self.subTest(explicit=explicit), self.assertRaises(ValueError):
+                part.check_plan(part.parse_plan(json.dumps(dict(data, conversation=explicit))), self.rows, {2})
+        with self.assertRaisesRegex(ValueError, 'scene_link_evidence'):
+            part.check_plan(plan, [self.rows[0], row(2, 'other', 'Другая тема')], {2})
+
+    def test_v2_role_claim_alone_cannot_connect_unrelated_messages(self):
+        roles = (part.SourceRole(1, subject='матч'), part.SourceRole(2, subject='матч', linked_to=1,
+                                                                   relation='Обсуждение матча'))
+        plan = part.Plan('reply', (1, 2), (2,), 'other', 'reaction', 'поддержать', roles, 'матч', 2)
+        with self.assertRaisesRegex(part.PlanSchemaError, 'disconnected'):
+            part.check_plan(plan, self.rows, {2})
+
     def test_real_new_basis_and_present_recipient_are_required(self):
         part.check_basis(self.decision, self.rows, {2})
         for decision in (replace(self.decision, basis=(999,)), replace(self.decision, basis=(1,)),

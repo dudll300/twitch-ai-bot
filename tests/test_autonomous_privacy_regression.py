@@ -157,7 +157,7 @@ class TransportPrivacyRegression(unittest.TestCase):
     def test_generator_gets_only_fixed_style_patterns_for_other_topics(self):
         private = ('@unrelated Классика старого матча', '@unrelated SECRET_A — зато SECRET_SUBJECT',
                    '«SECRET_QUOTE» — SECRET_END', 'Главное, чтоб SECRET_STORY',
-                   'SECRET_BODY. Главное, чтобы SECRET_PERSON', 'Зато SECRET_REWARD')
+                   'SECRET_BODY. Главное, чтобы SECRET_PERSON', 'Зато SECRET_REWARD звучит как SECRET_NAME — это SECRET_TOPIC')
         recent = [dict(text=text, time=i, target='unrelated', question='SECRET_QUESTION',
                        source='reward' if i == 5 else 'autonomous', status='sent')
                   for i, text in enumerate(private)]
@@ -166,11 +166,65 @@ class TransportPrivacyRegression(unittest.TestCase):
         generator = json.loads(http.call_args_list[1].args[0].data)['messages']
         data = json.loads(generator[-1]['content'])
         self.assertEqual(data['recent_bot_replies'], [])
-        self.assertCountEqual(data['avoid_style_patterns'], ['Зато…', '«…» — …', 'Главное, чтобы…'])
+        self.assertCountEqual(data['avoid_style_patterns'], ['Зато…', '«…» — …', 'Главное, чтобы…', 'Звучит как…', '— это…'])
         for marker in ('unrelated', 'SECRET_'):
             self.assertNotIn(marker, str(generator))
             self.assertNotIn(marker, str(trace))
         self.assertNotIn('SECRET_QUESTION', str(http.call_args_list[0].args[0].data))
+
+    def test_wire_prompt_budget_keeps_persona_and_mandatory_guards(self):
+        from reply_rules import CONTENT_SAFETY_RULE, TWITCH_PUBLICATION_RULE
+        persona = ("Ты весёлая девушка из чата. " * 100)[:1500]
+        with patch.dict(CFG, AI_PROMPT=persona):
+            _, http, _, _ = self.run_scene(rows(2))
+        selector, generator = [[m['content'] for m in json.loads(call.args[0].data)['messages']
+                                if m['role'] == 'system'] for call in http.call_args_list]
+        self.assertEqual(generator[0], persona)
+        for rules in selector, generator:
+            self.assertEqual(rules.count(privacy.PRIVACY_RULE), 1)
+            self.assertEqual(rules.count(TWITCH_PUBLICATION_RULE), 1)
+        self.assertIn(CONTENT_SAFETY_RULE, ''.join(generator))
+        self.assertNotIn('40–90', ''.join(generator))
+        self.assertLess(sum(map(len, generator)), 7200)
+        self.assertLess(sum(map(len, selector)), 5700)
+
+    def test_compact_plan_adds_only_two_explicit_ancestors_to_generation_and_review(self):
+        from autonomous_context import capture_autonomous_context
+        messages = rows(6)
+        for i in (1, 2, 5):
+            messages[i]['reply_parent_id'] = messages[2 if i == 5 else i-1]['message_id']
+        messages[3]['text'] = 'PRIVATE_NEIGHBOR'
+        messages[4].update(author=messages[5]['author'], user_id=messages[5]['user_id'], text='PRIVATE_SAME_AUTHOR')
+        data = dict(version=2, action='reply', basis=[6], target='viewer2', reason='reaction',
+                    topic='ёлка и патроны', intent='поддержать')
+        seen = Mock()
+        result, http, _, _ = self.run_scene(messages, [data, {'text': 'Удачная находка!'}],
+                                            new_ids={6}, on_result=seen)
+        payload = json.loads(json.loads(http.call_args_list[1].args[0].data)['messages'][-1]['content'])
+        plan_data = payload['participation_plan']
+        self.assertEqual(plan_data['conversation'], [2, 3, 6])
+        self.assertEqual(result.basis, (6,))
+        self.assertEqual([r['subject'] for r in plan_data['source_roles']], ['', '', ''])
+        reviewed = json.loads(capture_autonomous_context(CFG, result, messages, seen.call_args.args[1]).wire)
+        self.assertEqual([r['id'] for r in reviewed['messages']], [2, 3, 6])
+        self.assertEqual(reviewed['conversation_scene'], payload['conversation_scene'])
+        self.assertEqual(reviewed['messages'][1]['message_id'], reviewed['messages'][2]['reply_parent_id'])
+        self.assertNotIn('PRIVATE_', str((payload, reviewed)))
+        self.assertNotIn(data['topic'], str(reviewed))
+
+    def test_unavailable_or_inconsistent_parent_never_supplies_background(self):
+        data = dict(version=2, action='reply', basis=[2], target='viewer1', reason='reaction',
+                    topic='ёлка и патроны', intent='поддержать')
+        for change in (dict(text=CONTACT), dict(thread_id='unrelated'), dict(time=11000),
+                       dict(message_id='missing')):
+            messages = rows(2)
+            messages[1].update(reply_parent_id=messages[0]['message_id'], thread_id=messages[0]['message_id'])
+            messages[0].update(change)
+            with self.subTest(change=change):
+                _, http, _, _ = self.run_scene(messages, [data, {'text': 'Удачная находка!'}])
+                payload = json.loads(json.loads(http.call_args_list[1].args[0].data)['messages'][-1]['content'])
+                self.assertEqual(payload['participation_plan']['conversation'], [2])
+                self.assertEqual(payload['participation_plan']['source_roles'][0]['subject'], '')
 
     def test_selection_diagnostics_and_no_retries(self):
         invalid_schema = asdict(plan())

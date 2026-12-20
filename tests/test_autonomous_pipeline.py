@@ -273,6 +273,51 @@ class PipelineControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('ttl_expired', event['reasons'])
         self.assertEqual(event['context_metadata']['basis_age_ms'], 25000)
 
+    async def test_parent_deletion_after_selection_cancels_before_generation(self):
+        self.controller.receive(line('other', 'Выбираю подарок', 'id=root;user-id=42'))
+        self.controller.receive(line('neighbor', 'Другая тема', 'id=side;user-id=1'))
+        self.controller.receive(line('viewer', 'Давай куплю', 'id=reply;user-id=2;reply-parent-msg-id=root'))
+        self.now += 3
+        self.monotonic += 3
+        await self.controller.tick()
+        plan = Plan('reply', (3,), (3,), 'viewer', 'reaction', 'поддержать', topic='подарок', version=2)
+        def moderate():
+            self.controller.receive('@target-msg-id=root :tmi.twitch.tv CLEARMSG #channel :deleted')
+        self.assertEqual(len(self.execute(plan=plan, after_selection=moderate)), 1)
+        await self.controller.tick()
+        self.assertFalse(self.controller.quota)
+        self.assertFalse(any(event['status'] in {'preview', 'published'} for event in self.events))
+
+    async def test_generator_floor_stops_969ms_call_after_selection(self):
+        from message_history import MessageHistory
+        store = self.controller.history_store = MessageHistory(self.root)
+        await self.start()
+        def delayed():
+            self.monotonic += 26.031
+            self.now += 26.031
+        calls = self.execute(after_selection=delayed)
+        await self.controller.tick()
+        event = store.safety_recent()[0]
+        self.assertEqual(len(calls), 1)
+        self.assertIn('ttl_expired', event['reasons'])
+        self.assertEqual(event['stage'], 'generator_request')
+        self.assertEqual(event['http_attempts'], (1, 0, 0))
+        self.assertEqual(len(self.controller.requests), 1)
+
+    async def test_generator_floor_rolls_back_slow_quota_write(self):
+        await self.start()
+        write = self.controller.write_quota
+        def delayed(*args):
+            write(*args)
+            if len(args[1]) == 2:
+                self.monotonic += 26
+        with patch.object(self.controller, 'write_quota', side_effect=delayed):
+            calls = self.execute()
+        await self.controller.tick()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(self.controller.requests), 1)
+        self.assertEqual(len(json.loads((self.root / 'autonomous-quota.json').read_text())['requests']), 1)
+
     async def test_floor_does_not_limit_small_ttls_or_later_stages(self):
         auto.save_settings(self.root / 'autonomous.json', replace(self.settings, reply_ttl_seconds=5))
         self.controller.refresh()

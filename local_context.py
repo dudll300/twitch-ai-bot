@@ -320,25 +320,50 @@ def direct_only(bundle: LocalBundle) -> LocalBundle:
     return _bounded(LocalBundle(bundle.snapshot, direct=bundle.direct, error=bundle.error))
 
 
-def _build_bundle(snapshot, text, creative, available):
+# Scene matching is only a shortlist for the autonomous writer. Common chat
+# vocabulary, examples and negative guidance are not evidence of a shared topic.
+_GENERIC_TERMS = frozenset("""
+    после перед когда тогда чтобы просто снова только можно нужно лучше очень будет
+    этого такой теперь сейчас иногда всегда человек играть играет шутка шутит канал
+    использовать другой вместе каждый здесь часто может получается
+""".split())
+
+
+def _topic_terms(text):
+    # Match common Russian inflections (валюту / валюты, проиграл / проигрыши).
+    return {word[:5] if re.fullmatch(r"[а-я]+", word) else word for word in re.findall(r"[^\W\d_]{5,}", normalize(text))
+            if word not in _GENERIC_TERMS and not word.startswith(("игров", "зрител", "стрим", "сообщен"))}
+
+
+def _build_bundle(snapshot, text, creative, available, *, topical_only=False):
     settings = snapshot.settings
     if snapshot.error or not settings.enabled:
         return LocalBundle(snapshot, error=snapshot.error)
+    direct = _direct_cards(snapshot, text)
+    terms = _topic_terms(text) if topical_only and creative else set()
+
+    def relevant(card):
+        if not topical_only or card in direct:
+            return True
+        description = " ".join((card.name, *card.aliases, card.meaning, card.situations))
+        return not terms.isdisjoint(_topic_terms(description))
+
     candidates = tuple(card for card in snapshot.cards
                        if creative and settings.max_per_reply and settings.hourly_limit
-                       and card.enabled and card.allow_situational and available(settings, card.id))
-    return _bounded(LocalBundle(snapshot, _direct_cards(snapshot, text), candidates))
+                       and card.enabled and card.allow_situational and available(settings, card.id)
+                       and relevant(card))
+    return _bounded(LocalBundle(snapshot, direct, candidates))
 
 
-def prepare_context(manager, text, *, snapshot=None, creative=True, preview=False) -> LocalBundle:
+def prepare_context(manager, text, *, snapshot=None, creative=True, preview=False, topical_only=False) -> LocalBundle:
     """Shared optional request boundary: dictionary failures keep ordinary AI work."""
     try:
         if preview:
             # Simulate an empty usage ledger. Do not open or reserve live quotas.
-            return _build_bundle(snapshot, text, creative, lambda settings, card_id: True)
+            return _build_bundle(snapshot, text, creative, lambda settings, card_id: True, topical_only=topical_only)
         if snapshot is None:
             snapshot = manager.snapshot()
-        return (manager.bundle(snapshot, text, creative=creative) if manager is not None
+        return (manager.bundle(snapshot, text, creative=creative, topical_only=topical_only) if manager is not None
                 else direct_bundle(snapshot, text))
     except Exception:
         error = "Не удалось подготовить локальный контекст. Ответ готовится без словаря."
@@ -436,9 +461,9 @@ class LocalContextManager:
             return False
         return True
 
-    def bundle(self, snapshot: LocalSnapshot, text: str, creative=True) -> LocalBundle:
+    def bundle(self, snapshot: LocalSnapshot, text: str, creative=True, *, topical_only=False) -> LocalBundle:
         with self._lock:
-            result = _build_bundle(snapshot, text, creative, self._available)
+            result = _build_bundle(snapshot, text, creative, self._available, topical_only=topical_only)
             self._notify_error(result.error, snapshot.revision, "runtime")
             if result.direct and not result.error:
                 try:

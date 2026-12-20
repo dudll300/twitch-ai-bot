@@ -203,7 +203,7 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.controller.buffer.messages), 0)
         self.configure(enabled=True, mode="publish")
         self.chat(prefix="Новый разговор")
-        self.executor.futures[0].set_result(self.reply("Что будем проходить дальше?", "question"))
+        self.executor.futures[0].set_result(self.reply("Удачи в новом прохождении!", "reaction"))
         await self.controller.tick()
         self.assertEqual(self.sent, [])
         self.assertEqual(self.events[-1]["status"], "skipped")
@@ -226,7 +226,7 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(valid())
             return False
         self.controller.sender = change_settings_before_send
-        self.executor.futures[0].set_result(self.reply("Какой следующий уровень?", "question"))
+        self.executor.futures[0].set_result(self.reply("Отличный уровень!", "reaction"))
         await self.controller.tick()
         self.assertEqual(self.sent, [])
         self.assertEqual(self.controller.quota, [])
@@ -306,7 +306,7 @@ class AutoTests(unittest.IsolatedAsyncioTestCase):
         for index in range(8):
             self.chat(prefix=f"Тема {index}")
             await self.start_check()
-            self.executor.futures[-1].set_result(self.reply(f"Сцена {index}?", "question"))
+            self.executor.futures[-1].set_result(self.reply(f"Сцена {index}!", "reaction"))
             await self.controller.tick()
             self.assertFalse(self.controller.eligible())
             self.now += 31

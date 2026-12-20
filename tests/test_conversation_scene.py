@@ -44,6 +44,18 @@ class ConversationSceneTests(unittest.TestCase):
         self.assertNotIn("Отшутиться, что я бот", data["participation_plan"]["intent"])
         self.assertEqual(data["conversation_scene"]["messages"][0]["recipient"]["kind"], "unknown")
 
+    def test_bare_helpless_disclaimers_are_not_answers_or_question_reactions(self):
+        for source, reason in [('Что там за обновление?', 'reaction'), ('Новый патч вышел', 'answer'),
+                               ('@helper Когда обновление?', 'joke')]:
+            plan = Plan('reply', (1,), (1,), 'viewer', reason, 'обсудить обновление')
+            for text in ('Без понятия, что там за обновление, но весело.', 'Понятия не имею!',
+                         'Не в курсе...', 'Не знаю, что там поменялось.'):
+                with self.subTest(source=source, text=text):
+                    decision, _ = self.run_scene([row(1, source)], plan=plan, text=text)
+                    self.assertEqual(decision.action, 'silent')
+        decision, _ = self.run_scene([row(1, 'Новый патч вышел')], text='Без понятия о времени играли всю ночь.')
+        self.assertEqual(decision.action, 'reply')
+
     def test_first_person_past_and_similar_nouns_do_not_address_someone(self):
         for text in ("Я устал", "Я вчера смотрел", "Я слышал", "Я видел", "творог", "творчество"):
             with self.subTest(text=text):

@@ -30,6 +30,10 @@ class StorageTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_legacy_question_reason_is_still_readable(self):
+        record = self.store.add("autonomous", "sent", action="reply", reason="question", answer="Старый вопрос?")
+        self.assertEqual(MessageHistory(self.root).detail(record)["reason"], "question")
+
     def test_build_lookup_precedes_opening_the_history_database(self):
         def lookup():
             self.assertFalse(self.store.path.exists())

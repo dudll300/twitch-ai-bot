@@ -64,7 +64,8 @@ def capture_autonomous_context(cfg, decision, messages, generated=None):
         row["text"] = clean(row["text"], 500)
         public.append(dict(id=row["sequence"], time=stamp(row["time"]),
             author=dict(login=row["author"], user_id=protocol_id(row.get("user_id", ""))),
-            text=row["text"], reply_parent_id=protocol_id(row.get("reply_parent_id", ""), message=True),
+            text=row["text"], message_id=protocol_id(row.get("message_id", ""), message=True),
+            reply_parent_id=protocol_id(row.get("reply_parent_id", ""), message=True),
             reply_parent_login=clean(row.get("reply_parent_login", ""), 25),
             thread_id=protocol_id(row.get("thread_id", ""), message=True)))
     identities = identity_context(cfg, selected)

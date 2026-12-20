@@ -302,6 +302,11 @@ def _selector_floor(ttl):
     return min(7, ttl // 3 + 1) if ttl >= 15 else 0
 
 
+def _generator_floor(ttl):
+    # Keep time for both writing and publication review at normal TTLs.
+    return min(4, ttl // 6 + 1) if ttl >= 15 else 0
+
+
 def _age_ms(seconds):
     return max(0, int(seconds * 1000))
 
@@ -698,7 +703,10 @@ class Autonomous:
             if len(self.requests) >= self.settings.request_hourly_limit:
                 raise RequestCancelled(code='quota_exhausted')
             selecting = request_trace is not None and request_trace.stage == 'selector_request'
-            floor = _selector_floor(self.settings.reply_ttl_seconds) if selecting else 0
+            ttl = self.settings.reply_ttl_seconds
+            floor = _selector_floor(ttl) if selecting else 0
+            if selected_plan is not None or (request_trace is not None and request_trace.stage == 'generator_request'):
+                floor = _generator_floor(ttl)
             considers_greeting = selecting and request_trace.considers_greeting
             channel = (self.cfg.get('TWITCH_CHANNEL', '') if channel is None else channel).casefold()
             if considers_greeting and not self.greeting_ready(channel):
@@ -770,10 +778,11 @@ class Autonomous:
             window.tighten(max(row["time"] for row in messages if row["sequence"] in plan.basis)
                            + self.settings.reply_ttl_seconds)
             decision = Decision("reply", target=plan.target, basis=plan.basis, reason=plan.reason)
-            if (cancel.is_set() or generation != self.generation
-                    or window.remaining(self.clock(), self.monotonic_clock()) <= 0
-                    or set(plan.basis).intersection(self.consumed_ids)):
-                raise RequestCancelled(code='ttl_expired' if window.remaining(self.clock(), self.monotonic_clock()) <= 0 else 'cancelled')
+            remaining = window.remaining(self.clock(), self.monotonic_clock())
+            if remaining <= 0 or remaining < _generator_floor(self.settings.reply_ttl_seconds):
+                raise RequestCancelled(code='ttl_expired')
+            if cancel.is_set() or generation != self.generation or set(plan.basis).intersection(self.consumed_ids):
+                raise RequestCancelled(code='cancelled')
             if not still_relevant(decision, messages, self.buffer.fresh(self.clock(), self.settings),
                                   new_ids, self.clock(), self.settings,
                                   observer_greeting=bool(request_trace and request_trace.observer_greeting)):

@@ -219,23 +219,29 @@ class NaturalFitTests(unittest.IsolatedAsyncioTestCase):
         selector, generator = [call.args[2] for call in api.call_args_list]
         rules = ' '.join(entry['content'] for entry in selector if entry['role'] == 'system')
         decoder = json.JSONDecoder()
-        examples = [part.parse_plan(json.dumps(decoder.raw_decode('{"version":2' + tail)[0]))
-                    for tail in rules.split('{"version":2')[1:]]
+        raw_examples = [decoder.raw_decode('{"version":2' + tail)[0] for tail in rules.split('{"version":2')[1:]]
+        examples = [part.parse_plan(json.dumps(data)) for data in raw_examples]
         self.assertTrue(any(example.action == 'silent' for example in examples))
         self.assertTrue(any(len(example.conversation) == 1 for example in examples))
-        self.assertTrue(any(len(example.conversation) > 1 and example.links and example.source_roles
+        self.assertTrue(any(len(example.conversation) > 1 and example.links and not example.source_roles
                             for example in examples))
-        for cue in ('кайфы', '700мб', 'я других не знаю(', 'Это чей дом?'):
-            self.assertIn(cue, rules)
+        for data in raw_examples:
+            if data['action'] == 'reply':
+                self.assertIsInstance(data['conversation'], list)
+        self.assertIn('silent/insufficient_context', rules)
+        self.assertIn('признать незнание', rules)
+        self.assertIn('просить уточнения', rules)
         data = json.loads(generator[-1]['content'])
         self.assertEqual([item['text'] for item in data['selected_conversation']], [r['text'] for r in rows])
         self.assertIn('Называй меня мистер дудл', str(generator))
         self.assertNotIn('прозвища и подколы из профиля зрителя необязательны', str(generator))
-        for prompt in (' '.join(item['content'] for item in generator[:-1]), CONTEXT_REVIEW_RULE):
-            self.assertIn('сломал что-то', prompt)
-            self.assertIn('сломался', prompt)
-            self.assertIn('topic', prompt)
-            self.assertIn('покупки', prompt)
+        instructions = ' '.join(item['content'] for item in generator[:-1])
+        for example in ('сломал что-то', 'сломался', 'покупки'):
+            self.assertIn(example, CONTEXT_REVIEW_RULE)
+            self.assertNotIn(example, instructions)
+        self.assertIn('topic', CONTEXT_REVIEW_RULE)
+        self.assertIn('topic', instructions)
+        self.assertIn('selected_conversation', instructions)
 
     def test_generator_sees_recent_replies_to_same_target_across_topics_without_leaking_others(self):
         rows = [row(10, "Интересно какие у кого итоги года на твиче будут", author="lopotik", user_id="77")]

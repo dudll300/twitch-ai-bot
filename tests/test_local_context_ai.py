@@ -270,17 +270,30 @@ class LocalContextAITests(unittest.TestCase):
     def test_situational_catalog_is_separate_from_neighbor_direct_understanding(self):
         rows = [row(1, "viewer", "Наконец победил босса"), row(2, "neighbor", "Опять sasun, третий проигрыш")]
         plan = part.Plan("reply", (1,), (1,), "viewer", "reaction", "Поздравить с конкретной победой")
-        reply, calls = self.pipeline(rows, plan, {"text": "Поздравляю с победой!", "creative_card_id": None}, new_ids={1})
-        local_payload = next(json.loads(message["content"].split("\n", 1)[1]) for message in calls[1]
-                             if '"direct_understanding_only"' in message["content"])
-        self.assertEqual(local_payload["direct_understanding_only"], [])
-        # The compact owner-approved catalog is still available for semantic
-        # selection; it does not inherit the neighbor's situation or direct hit.
-        self.assertEqual([card["id"] for card in local_payload["optional_creative_candidates"]], [self.card.id])
+        reply, calls = self.pipeline(rows, plan, {"text": "Поздравляю с победой!"}, new_ids={1})
+        self.assertIn(self.card.meaning, str(calls[0]))
+        self.assertNotIn(self.card.meaning, str(calls[1]))
+        self.assertNotIn("creative_card_id", str(calls[1]))
         selected = json.loads(calls[1][-1]["content"])["selected_conversation"]
         self.assertEqual([message["id"] for message in selected], [1])
         self.assertNotIn("третий проигрыш", str(calls[1]))
-        self.assertIsNone(reply.creative_card_id)
+        self.assertEqual(type(reply), part.Decision)
+
+    def test_autonomous_filters_unrelated_cards_before_budget_without_changing_rewards(self):
+        extra = LocalCard("store", "FunPay", (), "Торговля предметами в игре", "После покупки валюты в чате",
+                          "Проигрыши", "Игровые проигрыши", True, True)
+        snapshot = replace(self.snapshot, cards=(self.card, extra))
+        text = "После пятого проигрыша уже смешно"
+        bundle = part._scene_local_bundle(snapshot, text, self.manager, creative=True)
+        self.assertEqual(bundle.candidate_ids, {self.card.id})
+        self.assertEqual(self.manager.bundle(snapshot, text).candidate_ids, {self.card.id, extra.id})
+        for scene in ("После матча в чате всем весело", "Играю с друзьями", "Обсуждаем патч"):
+            self.assertIsNone(part._scene_local_bundle(snapshot, scene, self.manager, creative=True))
+        relevant = part._scene_local_bundle(snapshot, "Валюту уже потратили", self.manager, creative=True)
+        self.assertEqual(relevant.candidate_ids, {extra.id})
+        direct = part._scene_local_bundle(snapshot, "FunPay", self.manager, creative=True)
+        self.assertEqual(direct.direct, (extra,))
+        self.assertEqual(direct.candidate_ids, {extra.id})
 
     def test_both_stages_use_one_immutable_dictionary_snapshot(self):
         rows = [row(1, "viewer", "Как понять sasun?"), row(2, "friend", "Тоже слышал это слово")]
@@ -321,7 +334,7 @@ class LocalContextAITests(unittest.TestCase):
         self.assertFalse(self.manager.usage_path.exists())
 
     def test_generator_can_choose_no_card_or_silence_without_third_call(self):
-        rows = [row(1, "viewer", "Снова не прошёл босса"), row(2, "friend", "Давай ещё попытку")]
+        rows = [row(1, "viewer", "Снова проиграл боссу"), row(2, "friend", "Давай ещё попытку")]
         plan = part.Plan("reply", (1, 2), (1, 2), "viewer", "reaction", "Поддержать игрока")
         for text in ("Попробуй переждать его длинную атаку.", ""):
             with self.subTest(text=text):
