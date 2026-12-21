@@ -97,6 +97,9 @@ def main():
                                 point = QPoint(4, popup.height() // 2)
                                 color = image.pixelColor(point)
                                 assert color.alpha() == 255 and near(color, c["raised"]), (theme, color.name())
+                                assert popup.height() <= min(420, window.height()), (
+                                    "Combo popup overflowed window", combo.accessibleName(), popup.height(), window.height()
+                                )
                                 popup_count += 1
                                 combo.hidePopup()
                             for spin in window.pages.currentWidget().findChildren(NumberInput):
