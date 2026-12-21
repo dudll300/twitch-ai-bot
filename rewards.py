@@ -5,6 +5,7 @@ from runtime_events import emit_ui
 import asyncio
 import http.client
 import json
+import re
 import urllib.error
 import urllib.request
 from collections import deque
@@ -15,7 +16,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from twitch_auth import REDEMPTION_SCOPES, TemporaryTwitchError, get_access_token, validate
-from ai_client import http_error_detail
+from ai_client import clean_text, http_error_detail
 
 
 API_URL = "https://api.twitch.tv/helix"
@@ -63,6 +64,23 @@ def api_json(path: str, client_id: str, token: str, payload: dict | None = None)
         raise error(message) from None
     except (ValueError, http.client.HTTPException):
         raise TemporaryTwitchError("Twitch API вернул повреждённый ответ.") from None
+
+
+def fetch_channel_info(client_id: str, token: str, broadcaster_id: str) -> dict:
+    """Fetch public Twitch channel category/game via Helix without extra scopes."""
+    broadcaster_id = str(broadcaster_id or "").strip()
+    if not re.fullmatch(r"[0-9]{1,30}", broadcaster_id):
+        raise ValueError("Некорректный broadcaster_id для запроса канала Twitch.")
+    result = api_json(f"/channels?broadcaster_id={broadcaster_id}", client_id, token)
+    rows = result.get("data")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return {"game_name": "", "game_id": ""}
+    item = rows[0]
+    raw_name = item.get("game_name", "")
+    raw_id = item.get("game_id", "")
+    game_name = clean_text(raw_name, 100) if isinstance(raw_name, str) else ""
+    game_id = clean_text(raw_id, 40) if isinstance(raw_id, str) else ""
+    return {"game_name": game_name, "game_id": game_id}
 
 
 def subscribe(client_id: str, token: str, broadcaster_id: str,

@@ -264,7 +264,9 @@ class MainWindow(StudioShell, QMainWindow):
                                         lambda: self.profiles_editor.rows, safety_store=self.safety_page.store,
                                         get_answer_model=lambda: self.model.currentText(), get_diagnostic_model=self._runtime_model)
         self.pages.addWidget(self.testing_page)
-        self.local_context_page = LocalContextPage(self._root)
+        self.local_context_page = LocalContextPage(
+            self._root, get_credentials=self._test_credentials, get_default_model=self._runtime_model
+        )
         self.pages.addWidget(self.local_context_page)
         self.history_page = HistoryPage(self._root)
         self.pages.addWidget(self.history_page)
@@ -329,6 +331,8 @@ class MainWindow(StudioShell, QMainWindow):
         self.prompt_builder.test_requested.connect(self._test_prompt_draft)
         self.prompt_builder.connection_requested.connect(lambda: self._navigate(PAGE_CONNECTION))
         self.local_context_page.changed.connect(self._local_context_changed)
+        self.api_key.textChanged.connect(self.local_context_page.invalidate_catalog)
+        self.base_url.textChanged.connect(self.local_context_page.invalidate_catalog)
         self.safety_page.changed.connect(self._local_context_changed)
         self.api_key.textChanged.connect(self.safety_page.model_catalog.invalidate)
         self.base_url.textChanged.connect(self.safety_page.model_catalog.invalidate)
@@ -1001,6 +1005,7 @@ class MainWindow(StudioShell, QMainWindow):
         self.history_page.shutdown()
         self.dashboard.shutdown()
         self.safety_page.shutdown()
+        self.local_context_page.shutdown()
         super().closeEvent(event)
 
 

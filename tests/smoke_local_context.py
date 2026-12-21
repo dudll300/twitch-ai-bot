@@ -189,6 +189,45 @@ def main():
             assert load_document(root / "local-context.json").cards[0].name == "Сохранить всё"
             assert (root / "prompt.txt").read_text(encoding="utf-8").strip() == "Общий черновик."
             window.deleteLater()
+
+        # v0.9.3: JSON import/export and AI card preview merge into drafts offline.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            window = new_window(root)
+            page = window.local_context_page
+            fill_card(page, "Свага", "Другой стример.")
+            exported = page.export_cards_to_text()
+            assert '"Свага"' in exported
+            pack = json.dumps({
+                "cards": [
+                    {"name": "Свага", "meaning": "Дубликат"},
+                    {"name": "Прик", "aliases": ["прикинь"], "meaning": "Сокращение от прикинь."},
+                ]
+            }, ensure_ascii=False)
+            imported = page.import_cards_from_text(pack)
+            assert len(imported.cards) == 1 and imported.skipped == 1
+            assert any(row["name"] == "Прик" for row in page.rows)
+            from local_context_builder import CardBuildResult
+            preview_res = CardBuildResult(
+                cards=({
+                    "id": "ow2", "name": "Overwatch 2", "aliases": ["овервотч"],
+                    "meaning": "Командный шутер.", "situations": "", "avoid": "",
+                    "example": "", "enabled": True, "allow_situational": False,
+                },),
+                warnings=("Отфильтровано коротких алиасов (1–2 символа): 1.",),
+            )
+            window._navigate(gui.PAGE_LOCAL_CONTEXT)
+            page.knowledge_tabs.setCurrentIndex(1)
+            QApplication.processEvents()
+            page._show_ai_preview(preview_res)
+            assert page.ai_preview_box.isVisible() and page.ai_preview_list.count() == 1
+            page.add_selected_ai_cards()
+            assert not page.ai_preview_box.isVisible()
+            assert page.knowledge_tabs.currentIndex() == 0
+            assert any(row["name"] == "Overwatch 2" for row in page.rows)
+            assert page.apply()
+            assert len(load_document(root / "local-context.json").cards) == 3
+            window.close()
     app.processEvents()
     print("Local context GUI smoke passed")
 

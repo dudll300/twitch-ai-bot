@@ -34,7 +34,7 @@ from safety_settings import PolicyStore, policy_scope, current_policy, policy_bi
 from viewer_recognition import related_context
 from paths import data_dir
 from participation import RequestCancelled
-from rewards import REDEMPTION_CACHE_LIMIT, RewardListener
+from rewards import REDEMPTION_CACHE_LIMIT, RewardListener, fetch_channel_info
 from twitch_auth import get_access_token
 
 
@@ -578,6 +578,7 @@ class Bot:
         rewards_task = None
         reader_task = None
         autonomous_task = None
+        category_task = None
         try:
             await self.send(writer, "PASS oauth:" + access_token)
             await self.send(writer, "NICK " + self.cfg["TWITCH_BOT_NAME"])
@@ -589,6 +590,23 @@ class Bot:
                 lambda: self._paid_busy or not queue.empty(),
             )
             autonomous_task = asyncio.create_task(self.autonomous.run())
+
+            async def poll_category() -> None:
+                # Best-effort background category sync; never blocks IRC or rewards.
+                while True:
+                    try:
+                        token = await listener._token()
+                        info = await asyncio.to_thread(
+                            fetch_channel_info, self.cfg["TWITCH_CLIENT_ID"], token, listener.broadcaster_id
+                        )
+                        self.autonomous.set_stream_category(info.get("game_name", ""))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+                    await asyncio.sleep(180)
+
+            category_task = asyncio.create_task(poll_category())
             async def read_chat() -> None:
                 while raw := await reader.readline():
                     line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -646,12 +664,14 @@ class Bot:
             self.history_recipients.clear()
             if autonomous_task is not None:
                 autonomous_task.cancel()
+            if category_task is not None:
+                category_task.cancel()
             worker.cancel()
             if reader_task is not None:
                 reader_task.cancel()
             if rewards_task is not None:
                 rewards_task.cancel()
-            await asyncio.gather(*(task for task in (worker, reader_task, rewards_task, autonomous_task) if task), return_exceptions=True)
+            await asyncio.gather(*(task for task in (worker, reader_task, rewards_task, autonomous_task, category_task) if task), return_exceptions=True)
             self.deliveries.clear()
             while not queue.empty():
                 user, user_id, question, redemption_id = queue.get_nowait()

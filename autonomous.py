@@ -267,6 +267,9 @@ class ChatBuffer:
         return True
 
 
+STREAM_CATEGORY_TTL_SECONDS = 600
+
+
 @dataclass(frozen=True)
 class Pending:
     future: object
@@ -285,6 +288,7 @@ class Pending:
     mode: str = ''
     base_delay: float | None = None
     reply_sources: tuple = ()
+    stream_category: str = ''
 
 
 def _reply_sources(replies, channel):
@@ -377,8 +381,29 @@ class Autonomous:
         self._safety_invalid = False
         self._last_ui_status = ""
         self._last_ui_reason = ""
+        self._stream_category = ""
+        self._stream_category_at = float("-inf")
         self._load_quota()
         self.refresh()
+
+    def set_stream_category(self, game_name: str):
+        """Store Twitch channel category with a bounded TTL; ignore unsafe/empty text."""
+        value = clean_text(str(game_name or ""), 100)
+        if value and contains_private_data(value):
+            value = ""
+        with self._state_lock:
+            self._stream_category = value
+            self._stream_category_at = self.monotonic_clock() if value else float("-inf")
+
+    def current_stream_category(self) -> str:
+        with self._state_lock:
+            if not self._stream_category:
+                return ""
+            if self.monotonic_clock() - self._stream_category_at > STREAM_CATEGORY_TTL_SECONDS:
+                self._stream_category = ""
+                self._stream_category_at = float("-inf")
+                return ""
+            return self._stream_category
 
     def emit_status(self, last_status=None, last_reason=None):
         """Emit safe scalar quota/status telemetry outside critical send paths."""
@@ -971,7 +996,10 @@ class Autonomous:
                                 evidence = {key: generated[key] for key in (
                                     "conversation", "participation_plan", "confirmed_recipients", "participation_mode")
                                     if isinstance(generated, dict) and key in generated}
-                                scene = capture_autonomous_context(self.cfg, decision, pending.messages, evidence)
+                                scene = capture_autonomous_context(
+                                    self.cfg, decision, pending.messages, evidence,
+                                    local_bundle=local_bundle, stream_category=pending.stream_category,
+                                )
                             except (PrivacyViolation, PrivacyAnalysisLimit, PrivacyCheckError):
                                 raise
                             except (ValueError, TypeError, KeyError, OverflowError):
@@ -1173,6 +1201,7 @@ class Autonomous:
 
         recent_replies = tuple(dict(row) for row in self.recent_replies
                                if now - row["time"] < 3600 and row.get("channel", request_channel).casefold() == request_channel)
+        stream_category = self.current_stream_category()
         kwargs = {"profiles": deepcopy(self.profiles), "memory_data": deepcopy(self.memory_data), "new_ids": new_ids,
                   "request_trace": request_trace,
                   "consumed_ids": tuple(self.consumed_ids),
@@ -1182,12 +1211,15 @@ class Autonomous:
                                                                  request_trace, request_channel,
                                                                  selected_plan=selected_plan, messages=rows, new_ids=new_ids),
                   "before_selection": prepare_selection, "before_generation": prepare_generation}
+        if stream_category:
+            kwargs["stream_category"] = stream_category
         if self.local_manager is not None:
             kwargs.update(local_manager=self.local_manager, local_snapshot=local_snapshot)
         history_ref = [None, None]
         pending = Pending(None, generation, rows, new_ids, now, cancel, window, local_snapshot,
                           history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode,
-                          base_delay, reply_sources=tuple(_reply_sources(recent_replies, request_channel)))
+                          base_delay, reply_sources=tuple(_reply_sources(recent_replies, request_channel)),
+                          stream_category=stream_category)
         self.preparing = pending
         try:
             # Report checking before submission, never from a reservation callback.

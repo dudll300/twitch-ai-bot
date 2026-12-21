@@ -180,6 +180,11 @@ class MessageHistory:
                                  and type(value) is int and value >= 0})
                 metadata.update({key: value for key, value in review.context_metadata
                                  if key == 'creative_used' and type(value) is int and value in (0, 1)})
+                for key, value in review.context_metadata:
+                    if (key == 'selector_model' and isinstance(value, str)
+                            and 0 < len(value.strip()) <= 200
+                            and not any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value)):
+                        metadata['selector_model'] = self.redact(value.strip())
             connection.execute('INSERT INTO safety_events(time,scenario,record_id,status,stage,reasons,ai_attempted,model,seconds,policy_version,http_attempts,twitch_attempted,context_metadata) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (self.clock(), scenario, record_id, review.status, stage, json.dumps(reasons),
                  int(review.ai_attempted), model, review.seconds, review.policy_version[:64],

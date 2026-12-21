@@ -71,6 +71,8 @@ def format_diagnostics(events):
             if timings:
                 lines.append("Тайминги: " + ", ".join(timings))
             extras = []
+            if meta.get("selector_model"):
+                extras.append("модель селектора: " + str(meta["selector_model"]))
             if "creative_used" in meta:
                 extras.append("творческая карточка: " + ("да" if meta["creative_used"] else "нет"))
             for key, title in (("new_messages", "новых сообщений"), ("candidates", "кандидатов"),
