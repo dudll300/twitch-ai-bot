@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, dev, 'feature/**', 'codex/interface-*']
   workflow_dispatch:
+  pull_request:
 
 permissions:
   contents: read
@@ -43,6 +44,13 @@ jobs:
       - run: python tests/smoke_safety.py
       - run: python tests/smoke_runtime_transport.py
       - run: python tests/smoke_studio_idle.py
+      - run: python tests/smoke_orbit_cinema.py
+      - run: python tests/smoke_orbit_flow.py
+      - run: python tests/smoke_orbit_follow.py
+      - run: python tests/smoke_orbit_motion.py
+      - run: python tests/smoke_orbit_refinements.py
+      - run: python tests/smoke_orbit_soft.py
+      - run: python -m design_lab.smoke
       - run: python -c "import json, subprocess; from pathlib import Path; Path('build-info.json').write_text(json.dumps({'commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()}),encoding='utf-8')"
       - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name TwitchAIBot --icon "assets/app.ico" --add-data "assets/app.ico;assets" --add-data "assets/checkmark.svg;assets" --add-data "assets/fonts;assets/fonts" --add-data "memory.example.json;." --add-data "build-info.json;." app.py
       - run: python tests/smoke_package.py

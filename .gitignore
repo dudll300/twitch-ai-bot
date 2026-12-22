@@ -16,6 +16,13 @@ memory.json
 .twitch_broadcaster_token.json.*.tmp
 __pycache__/
 .venv/
+.venv-gui/
+.venv-console/
+.autonomous-quota.lock
+.reward-recovery/
+.settings-*
+.env.recovery*.bak
+prompt.txt.recovery*.bak
 .test-deps/
 build/
 dist/

@@ -35,6 +35,7 @@ class PromptBuilder(QWidget):
         self._closed, self._busy, self._editable = False, False, True
         self._operation = None
         self._previous = None
+        self._applying_prompt = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(20)
@@ -255,15 +256,25 @@ class PromptBuilder(QWidget):
             self.status.setText("Этот вариант уже находится в общем промпте.")
             return
         self._previous = self.get_prompt()
-        self.set_prompt(self.preview.toPlainText())
+        self._applying_prompt = True
+        try:
+            self.set_prompt(self.preview.toPlainText())
+        finally:
+            self._applying_prompt = False
         self.status.setText("Вариант применён к черновику. Файлы ещё не изменены; доступна отмена замены.")
         self._update_state()
+
+    def prompt_changed(self):
+        if not self._applying_prompt and self._previous is not None:
+            self._previous = None
+            self._update_state()
 
     def undo_apply(self):
         if not self.undo_button.isEnabled():
             return
-        self.set_prompt(self._previous)
+        previous = self._previous
         self._previous = None
+        self.set_prompt(previous)
         self.status.setText("Предыдущий общий промпт восстановлен в интерфейсе.")
         self._update_state()
 

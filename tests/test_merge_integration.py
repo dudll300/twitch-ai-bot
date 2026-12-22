@@ -129,8 +129,13 @@ class BotTelemetryTests(unittest.IsolatedAsyncioTestCase):
         writer.write, writer.close = Mock(), Mock()
         started = asyncio.Event()
 
-        async def record(status, **fields):
+        both_queued = asyncio.Event()
+        update = self.instance.history_update
+
+        async def record(record_id, status, **fields):
+            await update(record_id, status, **fields)
             if status == "generating":
+                await both_queued.wait()
                 started.set()
                 await asyncio.Event().wait()  # Disconnect before any AI call.
 
@@ -140,6 +145,7 @@ class BotTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 if not started.is_set():
                     await on_question("viewer", "123", "Как играть?", "one")
                     await on_question("other", "456", "Как пройти босса?", "two")
+                    both_queued.set()
                 await asyncio.Event().wait()
             fixture.run.side_effect = listen
             return fixture
@@ -147,7 +153,7 @@ class BotTelemetryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "get_access_token", return_value="fixture"), \
                 patch.object(bot, "RewardListener", side_effect=listener), \
                 patch.object(bot.asyncio, "open_connection", side_effect=[(first, writer), (second, writer)]), \
-                patch.object(self.instance, "history_add", side_effect=record):
+                patch.object(self.instance, "history_update", side_effect=record):
             task = asyncio.create_task(self.instance.connection())
             try:
                 await asyncio.wait_for(started.wait(), 3)

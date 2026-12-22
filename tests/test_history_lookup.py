@@ -16,7 +16,7 @@ from recent_context import PERSONAL_REPLY_SECONDS, PUBLIC_CANDIDATE_LIMIT
 def legacy_rows(connection, channel, now, recipient=None, **options):
     kind = "r.kind='autonomous'" if recipient is not None else "r.kind IN ('autonomous','reward')"
     return connection.execute("""
-        SELECT r.kind,r.viewer,r.viewer_id,r.sent_text,
+        SELECT r.id AS record_id,r.kind,r.viewer,r.viewer_id,r.sent_text,
                CASE WHEN r.kind='autonomous' THEN r.context ELSE NULL END AS context,r.mode,r.channel,
                MIN(e.time) AS sent_at
         FROM records r JOIN events e ON e.record_id=r.id AND e.status='sent'

@@ -55,6 +55,7 @@ class StorageTests(unittest.TestCase):
         record = self.store.add("reward", "error", question="Старый вопрос")
         with closing(sqlite3.connect(self.store.path)) as conn:
             if "redemption_id" in {r[1] for r in conn.execute("PRAGMA table_info(records)")}:
+                conn.execute("DROP INDEX IF EXISTS records_redemptions")
                 conn.execute("ALTER TABLE records DROP COLUMN redemption_id")
         before = self.store.path.read_bytes()
         reopened = MessageHistory(self.root)

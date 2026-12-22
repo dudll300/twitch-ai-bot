@@ -21,6 +21,7 @@ STATUS_NAMES = {
     "sent": "Отправлено", "preview": "Предпросмотр", "silent": "Решение: молчать",
     "skipped": "Не отправлено", "cancelled": "Отменено", "error": "Ошибка",
     "send_error": "Ошибка отправки · доставка не подтверждена",
+    "delivery_unknown": "Нужна сверка · Twitch отклонил одно из сообщений",
     "rejected": "Отказ",
 }
 from safety import REASON_NAMES
@@ -653,7 +654,9 @@ class HistoryPage(GlowSurface):
             if row.get("redemption_id"):
                 metadata += "\nНаграда: " + row["redemption_id"]
             if row["status"] in REFUND_STATUSES:
-                if row.get("redemption_delivered"):
+                if row["status"] == "delivery_unknown":
+                    metadata += "\nНеизвестно, к какой реплике относится отказ Twitch. Сверьте чат до возврата баллов."
+                elif row.get("redemption_delivered"):
                     metadata += "\nПовторная попытка по этой награде была доставлена."
                 else:
                     if row["status"] == "send_error":

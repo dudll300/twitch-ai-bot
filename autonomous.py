@@ -4,6 +4,7 @@ from runtime_events import emit_ui
 
 import asyncio
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
@@ -157,7 +158,7 @@ class ChatBuffer:
         self.sequence = 0
         self.seen = deque(maxlen=1000)
         self._fingerprints: dict[int, bytes] = {}
-        self._co_authors: dict[int, set[tuple[str, str]]] = {}
+        self._co_authors: dict[int, set[tuple[str, str, str]]] = {}
         self.deleted = OrderedDict()
         self.cutoffs = OrderedDict()
         self.fragments = FragmentGuard()
@@ -172,7 +173,7 @@ class ChatBuffer:
     def unique_authors(self, rows) -> set[str]:
         authors = {row["author"] for row in rows}
         for row in rows:
-            for co_author, _uid in self._co_authors.get(row["sequence"], ()):
+            for co_author, _uid, _mid in self._co_authors.get(row["sequence"], ()):
                 authors.add(co_author)
         return authors
 
@@ -195,9 +196,10 @@ class ChatBuffer:
         if event.kind in ("all", "uncertain"):
             self._fingerprints.clear()
             self._co_authors.clear()
-        elif event.kind == "user":
+        elif event.kind in ("user", "message"):
             for seq, co in list(self._co_authors.items()):
-                filtered = {ca for ca in co if not event.affects({"author": ca[0], "user_id": ca[1]})}
+                filtered = {ca for ca in co if not event.affects(
+                    {"author": ca[0], "user_id": ca[1], "message_id": ca[2]})}
                 if filtered:
                     self._co_authors[seq] = filtered
                 else:
@@ -289,7 +291,8 @@ class ChatBuffer:
                     if self._fingerprints.get(seq) == fingerprint:
                         if existing["author"] != author:
                             co = self._co_authors.setdefault(seq, set())
-                            co.add((author, uid if re.fullmatch(r"[0-9]{1,30}", uid) else ""))
+                            if len(co) < 1000:
+                                co.add((author, uid if re.fullmatch(r"[0-9]{1,30}", uid) else "", mid))
                         break
                 self.seen.append((now, fingerprint, tags.get("id", ""), author))
             return False
@@ -386,6 +389,25 @@ class RequestWindow:
         self.monotonic_deadline += difference
 
 
+_quota_lock = RLock()
+
+
+@contextmanager
+def _quota_file_lock(root):
+    """Serialize read/reserve/rollback across controllers and processes."""
+    root.mkdir(exist_ok=True, parents=True)
+    with _quota_lock, (root / ".autonomous-quota.lock").open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Closing the descriptor releases the lock, including on exceptions.
+        yield
+
+
 class Autonomous:
     def __init__(self, cfg, root, *, profiles=None, memory_data=None,
                  clock=time.time, monotonic_clock=time.monotonic,
@@ -438,6 +460,8 @@ class Autonomous:
         self._last_ui_reason = ""
         self._stream_category = ""
         self._stream_category_at = float("-inf")
+        self._quota_revision = None
+        self._other_channels = {}
         self._load_quota()
         self.refresh()
 
@@ -500,14 +524,36 @@ class Autonomous:
                    "status": status, "action": action, "text": redact_secret(text, self.cfg.get("AI_API_KEY", "")),
                    "reason": reason, "target": target, "basis": list(basis)})
 
+    @contextmanager
+    def _quota_transaction(self):
+        try:
+            with self._state_lock, _quota_file_lock(self.root):
+                self._load_quota()
+                if self.quota_error:
+                    raise RequestCancelled(code="quota_storage_error")
+                yield
+        except OSError:
+            self.quota_error = True
+            raise RequestCancelled(code="quota_storage_error") from None
+
     def _load_quota(self):
         path = self.root / "autonomous-quota.json"
         if not path.exists():
             return
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            times = raw["times"]
-            requests = raw.get("requests", [])
+            channel = self.cfg.get("TWITCH_CHANNEL", "").casefold()
+            revision = (channel, raw.get("revision"))
+            if revision == self._quota_revision and revision[1]:
+                return
+            # Legacy single-channel counters belong to the first channel using
+            # the file. Keep top-level counters for older readers.
+            current = raw.get("channel", channel)
+            self._other_channels = dict(raw.get("other_channels", {}))
+            self._other_channels[current] = {k: raw.get(k) for k in ("times", "requests", "last_text") if k in raw}
+            own = self._other_channels.pop(channel, {"times": []})
+            times = own["times"]
+            requests = own.get("requests", [])
             if any(not isinstance(rows, list) or any(type(t) not in (int, float) or not math.isfinite(t) for t in rows)
                    for rows in (times, requests)):
                 raise ValueError("invalid quota")
@@ -521,8 +567,10 @@ class Autonomous:
             self.requests = sorted(t for t in requests if self.clock() - t < 3600)
             self.greeting_checks = {channel: at for channel, at in greeting_checks.items()
                                     if self.clock() - at < GREETING_INTERVAL_SECONDS}
-            self.last_text = clean_text(redact_secret(str(raw.get("last_text", "")), self.cfg.get("AI_API_KEY", "")), 450)
-        except (OSError, ValueError, KeyError, TypeError):
+            self.last_text = (clean_text(redact_secret(str(own.get("last_text", "")), self.cfg.get("AI_API_KEY", "")), 450)
+                              if self.quota else "")
+            self._quota_revision = revision
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
             self.quota_error = True
             self.event("error", reason="Не удалось прочитать счётчик самостоятельных реплик. Проверьте autonomous-quota.json.")
 
@@ -642,16 +690,26 @@ class Autonomous:
                     self.last_message_at = now
 
     @state_locked
-    def remember_reply(self, text, *, target="", source="autonomous", question="", basis=(), user_id="", source_rows=()):
+    def remember_reply(self, text, *, target="", source="autonomous", question="", basis=(), user_id="", source_rows=(),
+                       record_id=None):
         if not self.connected or not self.settings.enabled:
             return
-        self.recent_replies.append({"time": self.clock(), "text": clean_text(
+        self.recent_replies.append({"record_id": record_id, "time": self.clock(), "text": clean_text(
             redact_secret(text, self.cfg.get("AI_API_KEY", "")), 450), "target": target, "source": source,
             "question": clean_text(redact_secret(question, self.cfg.get("AI_API_KEY", "")), 400), "basis": tuple(basis),
             "user_id": user_id, "status": "sent", "channel": self.cfg.get("TWITCH_CHANNEL", ""),
             "basis_messages": tuple({"author": row["author"], "text": row["text"]} for row in source_rows
                                     if row["sequence"] in basis),
             "source_rows": tuple({key: row.get(key, "") for key in ("message_id", "user_id", "author")} for row in source_rows)})
+
+    @state_locked
+    def forget_reply(self, record_id):
+        if any(row.get("record_id") == record_id for row in self.recent_replies):
+            self.recent_replies = deque((row for row in self.recent_replies if row.get("record_id") != record_id),
+                                        maxlen=10)
+            # A pending selection may already have copied this text.
+            if self._checking():
+                self.interrupt()
 
     @state_locked
     def reward_reply_snapshot(self):
@@ -731,12 +789,18 @@ class Autonomous:
     def eligible(self, *, new_context=True):
         now = self.clock()
         self.quota, self.requests = self._hourly_usage(now)
+        if not self.quota:
+            self.last_text = ""
         self.buffer.fresh(now, self.settings)
         return self._check_reason(now, self.quota, self.requests, new_context=new_context) == "ready"
 
     def write_quota(self, quota, requests, text):
-        write_json(self.root / "autonomous-quota.json", {"times": quota, "requests": requests, "last_text": text,
-                                                       "greeting_checks": self.greeting_checks})
+        channel = self.cfg.get("TWITCH_CHANNEL", "").casefold()
+        revision = uuid.uuid4().hex
+        write_json(self.root / "autonomous-quota.json", {
+            "channel": channel, "revision": revision, "other_channels": self._other_channels,
+            "times": quota, "requests": requests, "last_text": text, "greeting_checks": self.greeting_checks})
+        self._quota_revision = (channel, revision)
 
     def greeting_ready(self, channel=None):
         with self._state_lock:
@@ -749,9 +813,11 @@ class Autonomous:
                 self.consumed_ids.append(value)
 
     def reserve(self, text, basis=(), *, before_commit=None):
-        with self._state_lock:
+        with self._quota_transaction():
             now = self.clock()
             quota = [t for t in self.quota if now - t < 3600] + [now]
+            if len(quota) > self.settings.hourly_limit:
+                raise RequestCancelled(code="publication_quota_exhausted")
             self.write_quota(quota, self.requests, text)
             # Storage can outlive the opportunity or a settings revision. Keep
             # the in-memory reservation uncommitted until the last check; no
@@ -773,7 +839,7 @@ class Autonomous:
     def before_request(self, generation, cancel, window, local_snapshot=None, request_trace=None, channel=None,
                        *, selected_plan=None, messages=(), new_ids=()):
         """Reserve each attempted HTTP call durably, from the AI worker."""
-        with self._state_lock:
+        with self._quota_transaction():
             if not self.safety_store.is_current(current_policy()):
                 raise SafetyBlocked(SafetyReview("cancelled", "", ("policy_changed",)))
             remaining = window.remaining(self.clock(), self.monotonic_clock())
@@ -1132,17 +1198,27 @@ class Autonomous:
                                 # it must not reject its own reservation as busy.
                                 self.reserve(text, decision.basis, before_commit=lambda: validate_reservation(lease_reserved=True))
                                 pending.request_trace.twitch_attempted = True
-                            sent = await self.sender(text, valid, reserve_send, **kwargs)
-                            if (sent and pending.generation == self.generation and self.connected
+                            try:
+                                sent = await self.sender(text, valid, reserve_send, **kwargs)
+                            except asyncio.CancelledError:
+                                attempted = pending.request_trace.twitch_attempted
+                                status = pending.request_trace.delivery_status or ("send_error" if attempted else "cancelled")
+                                await self.finish_history(pending, status, reason="autonomous_send" if attempted else "cancelled")
+                                raise
+                            disputed = pending.request_trace.delivery_status
+                            if (sent and not disputed and pending.generation == self.generation and self.connected
                                     and (pending.cancel is None or not pending.cancel.is_set())):
                                 self.output_fragments.check(decision.text, target_id, "public-replies", remember=True)
                                 self.remember_reply(text, target=decision.target, basis=decision.basis,
-                                                    user_id=target_id, source_rows=pending.messages)
+                                                    user_id=target_id, source_rows=pending.messages,
+                                                    record_id=pending.history_ref[0] if pending.history_ref else None)
                                 self.consecutive_silents = 0
                             final_reason = ('moderation_cancelled' if pending.generation == self.moderation_generation else
                                             '' if sent else cancellation_reason(invalid_reason))
-                            await self.finish_history(pending, "sent" if sent else "skipped", decision=decision,
+                            await self.finish_history(pending, disputed or ("sent" if sent else "skipped"), decision=decision,
                                 sent_text=text if sent else "", reason=final_reason)
+                            if pending.request_trace.delivery_status:
+                                sent, final_reason = False, "autonomous_send"
                             self.event("published" if sent else "skipped", text if sent else "", decision.reason,
                                        final_reason,
                                        target=decision.target if sent else "", basis=decision.basis if sent else ())
@@ -1254,7 +1330,7 @@ class Autonomous:
             self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autonomous-ai")
         # Recognition and HTTP both run in the same background worker, never in IRC's event loop.
         generation, cancel = self.generation, Event()
-        request_trace = RequestTrace()
+        request_trace = RequestTrace(cancel=cancel)
         request_trace.metadata.update(new_messages=len(new_ids), candidates=0, backoff=self.consecutive_silents,
                                       ttl_skips=expired, quota_skips=self.quota_skips, basis_age_ms=_age_ms(age))
         self.quota_skips = 0

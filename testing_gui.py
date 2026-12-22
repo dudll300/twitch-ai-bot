@@ -484,6 +484,7 @@ class TestingPage(QWidget):
             widget.deleteLater()
         self._result_widgets = {}
         self._result_headers = {}
+        self._copy_buttons = {}
         pending = Queue()
         for model in snapshot.models:
             result = ScrollPlainTextEdit()
@@ -497,7 +498,8 @@ class TestingPage(QWidget):
             box.addWidget(header)
             box.addWidget(result)
             copy = QPushButton("Копировать ответ")
-            copy.clicked.connect(lambda checked=False, editor=result: QApplication.clipboard().setText(editor.toPlainText()))
+            copy.setEnabled(False)
+            self._copy_buttons[model] = copy
             box.addWidget(copy)
             self.results_layout.addWidget(result_card)
             self._result_widgets[model] = result
@@ -532,6 +534,10 @@ class TestingPage(QWidget):
                     f"Моделей в каталоге: {len(models)}. Без отметки — доступность проверяется при запросе.")
             elif event[0] == "result":
                 result = event[1]
+                if result.answer and not result.error:
+                    copy = self._copy_buttons[result.model]
+                    copy.clicked.connect(lambda checked=False, answer=result.answer: QApplication.clipboard().setText(answer))
+                    copy.setEnabled(True)
                 self._result_headers[result.model].setText(f"{result.model} · {result.seconds:.2f} с · " + ("ошибка" if result.error else "проверка пройдена"))
                 self._result_widgets[result.model].setPlainText(
                     f"{result.model} · {result.seconds:.2f} с\n" +

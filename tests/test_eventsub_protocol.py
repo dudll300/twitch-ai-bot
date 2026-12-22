@@ -81,6 +81,41 @@ class EventSubProtocolTests(unittest.IsolatedAsyncioTestCase):
         original.close.assert_awaited_once()
         replacement.close.assert_awaited_once()
 
+    async def test_reconnect_processes_old_notifications_before_new_duplicates(self):
+        event = packet("notification", dict(event=dict(id="one", user_login="viewer", user_id="1",
+                       user_input="hello", reward=dict(title="Вопрос ИИ"))))
+        original = socket(welcome(), packet("session_reconnect", {"session": {"reconnect_url": "wss://eventsub.wss.twitch.tv/ws"}}))
+        original.__aiter__.return_value = [event]
+        listener = self.listener()
+        async def handshake():
+            await asyncio.sleep(.01)
+            self.assertEqual(listener.on_question.await_count, 1)
+            return welcome()
+        replacement = socket()
+        packets = iter([handshake, event, None])
+        async def receive():
+            item = next(packets)
+            if item is None:
+                raise asyncio.CancelledError
+            return await item() if callable(item) else item
+        replacement.recv.side_effect = receive
+        with patch.object(rewards, "connect", new_callable=AsyncMock, side_effect=[original, replacement]), patch.object(rewards, "subscribe"):
+            with self.assertRaises(asyncio.CancelledError):
+                await listener._listen("fixture-token")
+        listener.on_question.assert_awaited_once()
+        original.close.assert_awaited_once()
+        replacement.close.assert_awaited_once()
+
+    async def test_repeated_temporary_failures_increase_retry_delay(self):
+        listener = self.listener()
+        listener._token = AsyncMock(side_effect=[TemporaryTwitchError(), TemporaryTwitchError(), asyncio.CancelledError()])
+        with patch.object(rewards.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            with self.assertRaises(asyncio.CancelledError):
+                await listener.run()
+        delays = [call.args[0] for call in sleep.await_args_list]
+        self.assertEqual(delays[0], 5)
+        self.assertGreater(delays[1], 5)
+
     async def test_revocation_remains_a_terminal_user_action_not_an_infinite_retry(self):
         for status in ("authorization_revoked", "user_removed", "version_removed"):
             ws = socket(welcome(), packet("revocation", {"subscription": {"status": status}}))

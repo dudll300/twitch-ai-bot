@@ -153,9 +153,11 @@ def main():
         item = page.decisions.currentItem()
         refresh_page(page)
         assert not page._poll.isActive() and page.decisions.currentItem() is item
+        journal.add('reward', 'sent', question='Другая запись')
         page.history_button.click()
         assert window.pages.currentIndex() == gui.PAGE_HISTORY
         assert window.history_page.kind.currentData() == 'reward'
+        wait_for(lambda: window.history_page._detail_id == record_id)
         journal.safety_event('reward', SafetyReview('local_allowed', '@viewer Ответ'), record_id=record_id)
         window._navigate(gui.PAGE_SAFETY)
         wait_for(lambda: not page._loading)
@@ -175,6 +177,10 @@ def main():
         assert 'Проверка безопасности и смысла' in page.decisions.item(0).text()
         assert 'Ответ не соответствует разговору' in page.decisions.item(0).text()
         assert 'Найдено нарушение' not in page.decisions.item(0).text()
+        assert 'заблокировано' in page.last_review.text()
+        with patch.object(MessageHistory, 'safety_recent', side_effect=OSError):
+            refresh_page(page)
+            assert 'данные недоступны' in page.last_review.text()
         window._test_prompt()
         assert window.pages.currentIndex() == gui.PAGE_TESTING and window.testing_page.mode.currentIndex() == 0
         # A damaged file remains visible and repairable without credentials.

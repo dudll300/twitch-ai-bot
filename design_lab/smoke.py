@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtGui import QFontDatabase, QFontMetrics
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QAbstractButton, QDialog, QLineEdit, QPlainTextEdit, QWidget
+from PySide6.QtWidgets import QApplication, QAbstractButton, QDialog, QLineEdit, QWidget
+from ui_widgets import ScrollPlainTextEdit
 
 from design_lab.state import LabState, PAGE_TITLES
 from design_lab.ui import THEMES
@@ -153,8 +154,9 @@ def main(argv=None):
         window.resize(1280, 900)
         window.navigate("behavior")
         settle(app)
-        editors = [editor for editor in window.view.findChildren(QPlainTextEdit)
-                   if editor.isVisibleTo(window.view) and not editor.isReadOnly()]
+        editors = [editor for editor in window.view.findChildren(ScrollPlainTextEdit)
+                   if editor.accessibleName() == "Основная инструкция"
+                   and editor.isVisibleTo(window.view) and not editor.isReadOnly()]
         assert editors, "Behavior page must expose its editable prompt"
         editor = editors[0]
         editor.setFocus()

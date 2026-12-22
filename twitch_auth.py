@@ -41,7 +41,7 @@ class TemporaryTwitchError(OSError):
 
 def _oauth_json(response):
     try:
-        payload = json.load(response)
+        payload = http_transport.read_json(response, 256 * 1024)
     except (ValueError, http.client.HTTPException, OSError):
         raise TemporaryTwitchError("Twitch OAuth вернул повреждённый ответ.") from None
     if not isinstance(payload, dict):

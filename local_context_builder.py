@@ -345,9 +345,9 @@ def export_cards_json(document) -> str:
     return json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
 
 
-def _parse_import_bool(value, default: bool) -> bool:
+def _parse_import_bool(value) -> bool:
     if value is None:
-        return default
+        return False
     if type(value) is bool:
         return value
     if isinstance(value, str):
@@ -356,7 +356,8 @@ def _parse_import_bool(value, default: bool) -> bool:
             return True
         if lowered == "false":
             return False
-    return default
+    # In a simplified import, an unsupported explicit flag must never opt in.
+    return False
 
 
 def parse_import_cards(raw_text: str, existing_cards=()) -> CardBuildResult:
@@ -437,8 +438,8 @@ def parse_import_cards(raw_text: str, existing_cards=()) -> CardBuildResult:
         situations = _sanitize_multiline(item.get("situations", ""), FIELD_LIMITS["situations"])
         avoid = _sanitize_multiline(item.get("avoid", ""), FIELD_LIMITS["avoid"])
         example = _sanitize_multiline(item.get("example", ""), FIELD_LIMITS["example"])
-        enabled = _parse_import_bool(item.get("enabled", True), True)
-        allow_situational = _parse_import_bool(item.get("allow_situational", False), False) and bool(situations)
+        enabled = _parse_import_bool(item.get("enabled", True))
+        allow_situational = _parse_import_bool(item.get("allow_situational", False)) and bool(situations)
 
         used_terms.add(name_norm)
         for alias in clean_aliases:

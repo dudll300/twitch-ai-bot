@@ -2,6 +2,7 @@
 
 import http.client
 import json
+from http_transport import read_json
 import time
 import urllib.error
 import urllib.request
@@ -54,7 +55,7 @@ def fetch_models(auth: Credentials) -> tuple[Model, ...]:
     })
     try:
         with urllib.request.urlopen(request, timeout=AI_REQUEST_TIMEOUT_SECONDS) as response:
-            payload = json.load(response)
+            payload = read_json(response, 4 * 1024 * 1024)
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"Каталог: HTTP {exc.code}{http_error_detail(exc, auth.api_key)}") from None
     except (OSError, http.client.HTTPException):

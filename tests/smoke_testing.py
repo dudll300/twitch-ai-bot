@@ -183,6 +183,11 @@ def main():
         assert len(captured) == 2
         assert "HTTP 503" in page._result_widgets["exact/a"].toPlainText()
         assert "Ответ второй модели" in page._result_widgets["exact/b"].toPlainText()
+        assert not page._copy_buttons["exact/a"].isEnabled()
+        assert page._copy_buttons["exact/b"].isEnabled()
+        with patch.object(QApplication, "clipboard") as clipboard:
+            page._copy_buttons["exact/b"].click()
+            clipboard.return_value.setText.assert_called_once_with("Ответ второй модели")
         assert "entered-secret-key" not in " ".join(w.toPlainText() for w in page._result_widgets.values())
         assert "не учитывалась" in page.context.text()
         assert window.log.toPlainText() == ""

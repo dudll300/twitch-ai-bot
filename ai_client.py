@@ -1,6 +1,10 @@
 """Shared chat request construction and transport; no Twitch connection or writes."""
 
 import http.client
+import socket
+from concurrent.futures import wait
+from threading import Event
+from bounded_work import BoundedWorkers
 from dataclasses import dataclass, field
 from runtime_events import emit_ui
 
@@ -42,6 +46,8 @@ class RequestTrace:
     stage: str = "selector_request"
     attempts: dict = field(default_factory=lambda: dict(selector=0, generator=0, review=0))
     twitch_attempted: bool = False
+    cancel: Event | None = field(default=None, repr=False)
+    delivery_status: str = ""
     diagnostics: list[str] = field(default_factory=list)
     selector_silent: bool = False
     metadata: dict[str, int] = field(default_factory=lambda: dict(
@@ -366,6 +372,63 @@ def _read_response_json(response, deadline: float, *, max_bytes: int = MAX_COMPL
     return json.loads(b"".join(chunks).decode("utf-8"))
 
 
+_HTTP_WORKERS = BoundedWorkers("ai-http", 8)
+
+
+def _exchange(request, timeout, api_key, cancel):
+    """Bound DNS, headers, body and error reads by the same elapsed-time budget."""
+    deadline = time.monotonic() + timeout
+    stopped = Event()
+    active_socket = []
+
+    def watch(response):
+        raw = getattr(getattr(response, "fp", None), "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None:
+            active_socket.append(sock)
+        if stopped.is_set() or time.monotonic() >= deadline:
+            raise TimeoutError()
+
+    def read():
+        if stopped.is_set() or time.monotonic() >= deadline:
+            raise TimeoutError()
+        try:
+            response = urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            with error:
+                watch(error.fp)
+                return None, error.code, http_error_detail(error, api_key)
+        with response as body:
+            watch(body)
+            return _read_response_json(body, deadline), None, ""
+
+    future = _HTTP_WORKERS.submit(read)
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                from participation import RequestCancelled
+                raise RequestCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
+            done, _ = wait([future], timeout=min(remaining, .05) if cancel is not None else remaining)
+            if done:
+                if time.monotonic() > deadline:
+                    raise TimeoutError()
+                return future.result()
+    finally:
+        stopped.set()
+        if not future.done():
+            future.cancel()
+            # Closing a buffered stream here can block on the reader's lock.
+            # Interrupt the socket directly and let its owning thread close it.
+            for sock in active_socket:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
 def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
                        max_tokens: int = 512, reject_truncated: bool = False,
                        timeout_seconds: float = AI_REQUEST_TIMEOUT_SECONDS,
@@ -433,22 +496,20 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
         trace.metadata["http_timeout_ms"] = int(timeout_seconds * 1000)
         trace.metadata["ttl_limited"] = 1 if (remaining is not None and remaining < configured_timeout) else 0
         started = time.perf_counter_ns()
-    deadline = time.monotonic() + timeout_seconds
     try:
-        with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
-            if trace is not None:
-                trace.stage = request_stage + "_response"
-            data = _read_response_json(response, deadline)
-    except urllib.error.HTTPError as exc:
-        emit_ui("ai", state="error", model=model)
-        message = f"AI API вернул HTTP {exc.code}{http_error_detail(exc, cfg['AI_API_KEY'])}"
-        if exc.code in (400, 408, 429, 500, 502, 503, 504):
-            if exc.code in (408, 504):
+        data, status, detail = _exchange(request, timeout_seconds, cfg["AI_API_KEY"], getattr(trace, "cancel", None))
+        if status is not None:
+            emit_ui("ai", state="error", model=model)
+            message = f"AI API вернул HTTP {status}{detail}"
+            if status in (408, 504):
                 if timed:
                     trace.diagnostics.append("timeout_http")
-                raise TimeoutAIError(message) from None
-            raise TemporaryAIError(message) from None
-        raise RuntimeError(message) from None
+                raise TimeoutAIError(message)
+            if status in (400, 429, 500, 502, 503):
+                raise TemporaryAIError(message)
+            raise RuntimeError(message)
+        if trace is not None:
+            trace.stage = request_stage + "_response"
     except (TimeoutError, urllib.error.URLError) as exc:
         emit_ui("ai", state="error", model=model)
         if isinstance(exc, TimeoutError) or isinstance(exc.reason, TimeoutError):
@@ -501,7 +562,7 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
         # may use their ordinary bounded fallback; no extra call is added here.
         emit_ui("ai", state="error", model=model)
         raise TemporaryAIError("AI API вернул рассуждения вместо готового ответа.")
-    if reject_truncated and choice.get("finish_reason") == "length":
+    if (reject_truncated or request_stage == "generator") and choice.get("finish_reason") == "length":
         emit_ui("ai", state="error", model=model)
         raise TruncatedAIError("AI API обрезал результат. Повторите генерацию с более короткими пожеланиями.")
     emit_ui("ai", state="success", model=model)
