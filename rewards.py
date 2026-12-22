@@ -105,11 +105,13 @@ class RewardListener:
         self.broadcaster_id = ""
         self.seen_ids: set[str] = set()
         self.recent_ids: deque[str] = deque()
+        self._in_flight_ids: set[str] = set()
 
-    async def _token(self) -> str:
+    async def _token(self, *, interactive: bool = True) -> str:
+        kwargs = {} if interactive else {"interactive": False}
         return await asyncio.to_thread(
             get_access_token, self.client_id, self.channel_login,
-            self.token_path, REDEMPTION_SCOPES,
+            self.token_path, REDEMPTION_SCOPES, **kwargs,
         )
 
     async def prepare(self) -> None:
@@ -154,16 +156,22 @@ class RewardListener:
         if (not isinstance(redemption_id, str) or not isinstance(event.get("user_login", ""), str)
                 or not isinstance(event.get("user_input", ""), str)):
             raise TemporaryTwitchError("EventSub вернул неверные данные награды.")
-        if not redemption_id or not self._remember_redemption(redemption_id):
+        if not redemption_id or redemption_id in self.seen_ids or redemption_id in self._in_flight_ids:
             return
         login = event.get("user_login", "").lower()
         user_id = str(event.get("user_id", ""))
         # Preserve the full input for privacy checks before truncation.
         question = str(event.get("user_input", "")).strip()
         if not login or not question:
+            self._remember_redemption(redemption_id)
             print(f"Погашение {redemption_id}: нет логина или текста вопроса; проверьте награду в Twitch.", flush=True)
             return
-        await self.on_question(login, user_id, question, redemption_id)
+        self._in_flight_ids.add(redemption_id)
+        try:
+            await self.on_question(login, user_id, question, redemption_id)
+        finally:
+            self._in_flight_ids.discard(redemption_id)
+        self._remember_redemption(redemption_id)
 
     async def _listen(self, token: str) -> None:
         emit_ui("eventsub", state="connecting")

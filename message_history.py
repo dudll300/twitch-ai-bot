@@ -16,14 +16,30 @@ from irc import ModerationEvent
 from recent_context import (PERSONAL_REPLY_SECONDS, PERSONAL_REPLY_LIMIT, PUBLIC_CANDIDATE_LIMIT,
                             personal_reply, public_reply)
 
-STATUSES = {"generating", "generated", "sent", "preview", "silent", "skipped",
+STATUSES = {"queued", "generating", "generated", "sent", "preview", "silent", "skipped",
             "cancelled", "error", "send_error", "rejected"}
-REFUND_STATUSES = ("error", "send_error", "cancelled", "skipped", "generated", "generating")
+REFUND_STATUSES = ("error", "send_error", "cancelled", "skipped", "generated", "generating", "queued")
 FIELDS = ("channel", "viewer", "viewer_id", "model", "action", "reason", "question",
           "answer", "sent_text", "mode", "redemption_id")
 SUMMARY = "seq, id, created, updated, kind, status, " + ", ".join(FIELDS)
 SECRET_FIELDS = {"api_key", "ai_api_key", "access_token", "refresh_token", "authorization",
                  "client_secret", "password"}
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_PROTOCOL_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_NUMERIC_ID_RE = re.compile(r"[0-9]{1,30}")
+_BARE_NUMBER_RE = re.compile(r"\d[\d-]{10,18}\d")
+
+
+def _is_protocol_id(value):
+    if not isinstance(value, str) or not value:
+        return False
+    if _UUID_RE.fullmatch(value):
+        return True
+    return bool(_PROTOCOL_ID_RE.fullmatch(value) and (any(c.isalpha() for c in value) or not _BARE_NUMBER_RE.fullmatch(value)))
+
+
+def _is_numeric_id(value):
+    return isinstance(value, str) and bool(_NUMERIC_ID_RE.fullmatch(value))
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     session TEXT PRIMARY KEY, started REAL NOT NULL, version TEXT NOT NULL, commit_id TEXT NOT NULL
@@ -144,11 +160,34 @@ class MessageHistory:
 
     def _fields(self, values):
         redacted = self.redact(values)
-        # This column is supplied by verified IRC identity, not by parsing a
-        # viewer's JSON. Preserve it for ID-first reward history matching.
+        # Preserve verified Twitch protocol IDs so privacy card/phone regexes
+        # never corrupt UUIDv4 redemption IDs or numeric viewer IDs.
         uid = values.get('viewer_id', '')
-        if isinstance(uid, str) and re.fullmatch(r'[0-9]{1,30}', uid):
+        if _is_numeric_id(uid):
             redacted['viewer_id'] = uid
+        rid = values.get('redemption_id', '')
+        if _is_protocol_id(rid):
+            redacted['redemption_id'] = rid
+        return redacted
+
+    def _redact_context(self, context):
+        redacted = self.redact(context)
+        if not isinstance(context, dict) or not isinstance(redacted, dict):
+            return redacted
+        raw_conv = context.get("conversation")
+        red_conv = redacted.get("conversation")
+        if isinstance(raw_conv, list) and isinstance(red_conv, list) and len(raw_conv) == len(red_conv):
+            for raw_item, red_item in zip(raw_conv, red_conv):
+                if not isinstance(raw_item, dict) or not isinstance(red_item, dict):
+                    continue
+                for key in ("message_id", "reply_parent_id", "thread_id"):
+                    val = raw_item.get(key)
+                    if _is_protocol_id(val):
+                        red_item[key] = val
+                for key in ("user_id", "reply_parent_user_id"):
+                    val = raw_item.get(key)
+                    if _is_numeric_id(val):
+                        red_item[key] = val
         return redacted
 
     def safety_event(self, scenario, review, *, record_id=None):
@@ -172,14 +211,16 @@ class MessageHistory:
                         and type(value) in (int, bool) and 0 <= value <= 10}
             if scenario != 'reward':
                 metadata.update({key: min(value, 65535) for key, value in review.context_metadata
-                                 if key in {'new_messages', 'candidates', 'backoff', 'ttl_skips', 'quota_skips'}
+                                 if key in {'new_messages', 'candidates', 'backoff', 'ttl_skips', 'quota_skips',
+                                            'local_cards_enabled', 'local_direct', 'local_candidates',
+                                            'plan_conversation', 'plan_basis', 'plan_links', 'plan_components'}
                                  and type(value) is int and value >= 0})
                 metadata.update({key: min(value, 2_147_483_647) for key, value in review.context_metadata
                                  if key in {'selector_ms', 'generator_ms', 'review_ms', 'ttl_left_ms',
                                             'http_timeout_ms', 'basis_age_ms'}
                                  and type(value) is int and value >= 0})
                 metadata.update({key: value for key, value in review.context_metadata
-                                 if key == 'creative_used' and type(value) is int and value in (0, 1)})
+                                 if key in {'creative_used', 'ttl_limited'} and type(value) is int and value in (0, 1)})
                 for key, value in review.context_metadata:
                     if (key == 'selector_model' and isinstance(value, str)
                             and 0 < len(value.strip()) <= 200
@@ -225,7 +266,7 @@ class MessageHistory:
         if status == "silent" or values["action"] == "silent":
             context = None
         def insert(connection):
-            stored_context = json.dumps(self.redact(context), ensure_ascii=False, allow_nan=False) if context is not None else None
+            stored_context = json.dumps(self._redact_context(context), ensure_ascii=False, allow_nan=False) if context is not None else None
             connection.execute(
                 "INSERT INTO records (id, session, created, updated, kind, status, "
                 + ", ".join(FIELDS) + ", context, search) VALUES ("
@@ -258,7 +299,7 @@ class MessageHistory:
                 new_status = "silent"
             stored_context = row["context"]
             if context is not None:
-                stored_context = json.dumps(self.redact(context), ensure_ascii=False, allow_nan=False)
+                stored_context = json.dumps(self._redact_context(context), ensure_ascii=False, allow_nan=False)
             if (new_status in ("silent", "rejected", "error") or merged["action"] == "silent"
                     or (row["kind"] == "autonomous" and new_status in ("skipped", "cancelled"))
                     or values.get("reason") == "moderation_cancelled"):
@@ -313,7 +354,7 @@ class MessageHistory:
             clauses.append("kind=?")
             args.append(kind)
         if status == "not_sent":
-            clauses.append("status IN ('generated', 'generating', 'skipped', 'cancelled')")
+            clauses.append("status IN ('queued', 'generated', 'generating', 'skipped', 'cancelled')")
         elif status == "errors":
             clauses.append("status IN ('error', 'send_error')")
         elif status == "refund_check":
@@ -339,6 +380,10 @@ class MessageHistory:
                     "(redemption_id='' OR NOT EXISTS (SELECT 1 FROM records delivered "
                     "WHERE delivered.kind='reward' AND delivered.redemption_id=records.redemption_id "
                     "AND delivered.status='sent'))")
+                query_clauses.append(
+                    "(redemption_id='' OR NOT EXISTS (SELECT 1 FROM records newer "
+                    "WHERE newer.kind='reward' AND newer.redemption_id=records.redemption_id "
+                    "AND newer.seq > records.seq))")
             query_where = " WHERE " + " AND ".join(query_clauses) if query_clauses else ""
             columns = SUMMARY if has_redemption else SUMMARY.replace("redemption_id", "'' AS redemption_id")
             rows = [dict(row) for row in connection.execute(
@@ -390,6 +435,14 @@ class MessageHistory:
                 return None
             result = dict(row)
             result.setdefault("redemption_id", "")
+            rid = result["redemption_id"]
+            if result["kind"] == "reward" and rid and self._has_redemption_id(connection):
+                result["redemption_delivered"] = bool(connection.execute(
+                    "SELECT 1 FROM records WHERE kind='reward' AND redemption_id=? AND status='sent' LIMIT 1",
+                    (rid,),
+                ).fetchone())
+            else:
+                result["redemption_delivered"] = result["status"] == "sent"
             result["context"] = json.loads(result["context"]) if result["context"] else None
             result["events"] = [dict(event) for event in connection.execute(
                 "SELECT time, status, note FROM events WHERE record_id=? ORDER BY seq", (record_id,))]
@@ -537,8 +590,14 @@ class MessageHistory:
                     public = public_reply(candidate, now, channel=channel)
                     if public and (recipient is None or personal_reply(candidate, *recipient, now, channel=channel)):
                         candidate["basis_messages"] = public["basis_messages"]
+                        saved_mids = tuple(
+                            mid for item in anchors
+                            if isinstance(item, dict) and _is_protocol_id(mid := item.get("message_id", ""))
+                        )
                         candidate = self.redact(candidate)
                         candidate["user_id"] = saved_id
+                        if saved_mids:
+                            candidate["source_message_ids"] = saved_mids
                         result.append(candidate)
                         if recipient is not None and len(result) >= PERSONAL_REPLY_LIMIT:
                             break

@@ -10,8 +10,10 @@ message-history.sqlite3-journal
 memory.json
 .twitch_token.json
 .twitch_token.tmp
+.twitch_token.json.*.tmp
 .twitch_broadcaster_token.json
 .twitch_broadcaster_token.tmp
+.twitch_broadcaster_token.json.*.tmp
 __pycache__/
 .venv/
 .test-deps/
@@ -23,8 +25,11 @@ profiles.json
 profiles.tmp
 autonomous.json
 autonomous.tmp
+.autonomous.json.*.tmp
 autonomous-quota.json
 autonomous-quota.tmp
+.autonomous-quota.json.*.tmp
+.*.tmp
 local-context.json
 local-context.*.tmp
 local-context.corrupt-*.bak

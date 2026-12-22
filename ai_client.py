@@ -338,6 +338,34 @@ def send_messages(cfg: dict[str, str], model: str, messages: list[dict], *, befo
     return parse_local_reply(content, local_bundle, api_key=cfg["AI_API_KEY"])
 
 
+MAX_COMPLETION_RESPONSE_BYTES = 10 * 1024 * 1024
+
+
+def _read_response_json(response, deadline: float, *, max_bytes: int = MAX_COMPLETION_RESPONSE_BYTES):
+    """Read a JSON HTTP body bounded by a monotonic wall-clock deadline and size cap."""
+    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    chunks = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("AI API response exceeded total wall-clock deadline")
+        if sock is not None and hasattr(sock, "settimeout"):
+            sock.settimeout(remaining)
+        chunk = response.read(65536)
+        if not chunk:
+            break
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("AI API response exceeded maximum allowed size")
+        chunks.append(chunk)
+        if time.monotonic() > deadline:
+            raise TimeoutError("AI API response exceeded total wall-clock deadline")
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
 def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
                        max_tokens: int = 512, reject_truncated: bool = False,
                        timeout_seconds: float = AI_REQUEST_TIMEOUT_SECONDS,
@@ -382,6 +410,7 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
     # A reservation immediately precedes urlopen, including failed connections.
     emit_ui("ai", state="pending", model=model)
     remaining = None
+    configured_timeout = timeout_seconds
     short_budget = False
     if before_request is not None:
         try:
@@ -402,12 +431,14 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
         # transport cap or the reviewer's configured timeout.
         trace.metadata["ttl_left_ms"] = int(min(remaining or 0, 2_147_483) * 1000)
         trace.metadata["http_timeout_ms"] = int(timeout_seconds * 1000)
+        trace.metadata["ttl_limited"] = 1 if (remaining is not None and remaining < configured_timeout) else 0
         started = time.perf_counter_ns()
+    deadline = time.monotonic() + timeout_seconds
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
             if trace is not None:
                 trace.stage = request_stage + "_response"
-            data = json.load(response)
+            data = _read_response_json(response, deadline)
     except urllib.error.HTTPError as exc:
         emit_ui("ai", state="error", model=model)
         message = f"AI API вернул HTTP {exc.code}{http_error_detail(exc, cfg['AI_API_KEY'])}"

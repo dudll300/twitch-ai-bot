@@ -23,6 +23,29 @@ def load_settings(root: Path | None = None) -> tuple[dict[str, str], str]:
     return values, prompt
 
 
+def load_settings_with_errors(root: Path | None = None) -> tuple[dict[str, str], str, list[str]]:
+    """Load settings for GUI startup without crashing on unreadable/corrupt files."""
+    root = root or data_dir()
+    errors: list[str] = []
+    env_path = root / ".env"
+    first_run = not env_path.exists()
+    try:
+        raw_values = read_config(env_path)
+    except (UnicodeError, OSError):
+        raw_values = {}
+        errors.append("Не удалось прочитать файл .env (повреждена кодировка UTF-8 или нет доступа). Исправьте файл или сохраните настройки заново.")
+    values = {**DEFAULTS, **raw_values}
+    if first_run:
+        values["AI_FALLBACK_MODELS"] = FIRST_RUN_FALLBACK_MODELS
+    prompt_path = root / "prompt.txt"
+    try:
+        prompt = prompt_path.read_text(encoding="utf-8-sig") if prompt_path.exists() else SYSTEM_PROMPT
+    except (UnicodeError, OSError):
+        prompt = SYSTEM_PROMPT
+        errors.append("Не удалось прочитать файл prompt.txt (повреждена кодировка UTF-8 или нет доступа). Исправьте файл или сохраните промпт заново.")
+    return values, prompt, errors
+
+
 def save_settings(values: dict[str, str], prompt: str, root: Path | None = None, *,
                   allow_incomplete: bool = False, sections=("connection", "behavior"),
                   invalidate_auth: bool = True) -> None:

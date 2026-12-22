@@ -49,6 +49,46 @@ def parent_output():
             yield stream
 
 
+def _duplicate_stdin():
+    if os.name != "nt":
+        return os.fdopen(os.dup(0), "rb", buffering=0)
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel.GetStdHandle.restype = wintypes.HANDLE
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.DuplicateHandle.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+                                      ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD,
+                                      wintypes.BOOL, wintypes.DWORD]
+    kernel.DuplicateHandle.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.GetStdHandle(-10 & 0xffffffff)
+    if handle in (None, 0, ctypes.c_void_p(-1).value):
+        raise OSError("Parent input pipe is unavailable")
+    process, duplicate = kernel.GetCurrentProcess(), wintypes.HANDLE()
+    if not kernel.DuplicateHandle(process, handle, process, ctypes.byref(duplicate), 0, False, 2):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(duplicate.value, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        kernel.CloseHandle(duplicate)
+        raise
+    return os.fdopen(descriptor, "rb", buffering=0)
+
+
+@contextmanager
+def parent_input():
+    original = getattr(sys, "__stdin__", None)
+    binary = getattr(original, "buffer", None)
+    if binary is not None:
+        yield binary
+    else:
+        with _duplicate_stdin() as stream:
+            yield stream
+
+
 class SessionOutput:
     """Serialize complete Python log lines to the file and the parent pipe."""
     encoding, errors = "utf-8", "replace"

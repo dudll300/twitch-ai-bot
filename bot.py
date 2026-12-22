@@ -47,6 +47,15 @@ MAX_HISTORY_VIEWERS = 1000
 SERVICE_NOTICES = frozenset({PRIVACY_REFUSAL, REWARD_BLOCKED_REFUSAL, SAFETY_REFUSAL,
     "сейчас не получается ответить, попробуй позже.",
     "очередь переполнена, сообщи владельцу канала о возврате баллов."})
+NEGATIVE_NOTICE_IDS = frozenset({
+    "msg_banned", "msg_bad_characters", "msg_channel_blocked", "msg_channel_suspended",
+    "msg_duplicate", "msg_emoteonly", "msg_facebook", "msg_followersonly",
+    "msg_followersonly_followed", "msg_followersonly_zero", "msg_r9k", "msg_ratelimit",
+    "msg_rejected", "msg_rejected_mandatory", "msg_requires_verified_phone_number",
+    "msg_room_not_found", "msg_slowmode", "msg_subsonly", "msg_timedout",
+    "msg_verified_email", "no_permission", "unrecognized_cmd",
+})
+CHAT_JOIN_TIMEOUT_SECONDS = 15.0
 
 
 def config() -> dict[str, str]:
@@ -184,6 +193,9 @@ class RewardDelivery:
     login: str
     user_id: str
     cancel: Event = field(default_factory=Event)
+    record_id: str | None = None
+    source_message_ids: set[str] = field(default_factory=set)
+    write_started: bool = False
 
 
 class Bot:
@@ -198,9 +210,15 @@ class Bot:
         self.histories: dict[str, deque[tuple[str, str]]] = {}
         self.history_times: dict[str, deque[float]] = {}
         self.history_recipients: dict[str, deque[str]] = {}
+        self._login_keys: dict[str, set[str]] = {}
         self.fragments = FragmentGuard()
         self.history = MessageHistory(ROOT, secrets=(cfg.get("AI_API_KEY", ""),))
         self._paid_busy = False
+        self._stop_requested = False
+        self._stop_loop = None
+        self._stop_event: asyncio.Event | None = None
+        self._chat_ready: asyncio.Event | None = None
+        self._recent_sends: deque[tuple[float, str]] = deque(maxlen=10)
         self.autonomous = Autonomous(cfg, ROOT, profiles=self.ai_router.profiles, memory_data=self.memory,
                                      local_manager=self.local_context, history_store=self.history,
                                      fragment_guard=self.fragments)
@@ -212,6 +230,15 @@ class Bot:
         self.seen_redemptions: set[str] = set(recent)
         self.deliveries: dict[str, RewardDelivery] = {}
         self.recent_redemptions: deque[str] = deque(recent)
+
+    def request_stop(self) -> None:
+        self._stop_requested = True
+        loop, event = self._stop_loop, self._stop_event
+        if loop is not None and event is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
 
     async def send(self, writer: asyncio.StreamWriter, line: str) -> None:
         writer.write((line + "\r\n").encode("utf-8"))
@@ -230,6 +257,12 @@ class Bot:
         body = message[len(target) + 2:] if target else message
         service_notice = approval is None and target and body in SERVICE_NOTICES
         async with self._say_lock:
+            chat_ready = getattr(self, "_chat_ready", None)
+            if chat_ready is not None and not chat_ready.is_set():
+                try:
+                    await asyncio.wait_for(chat_ready.wait(), timeout=CHAT_JOIN_TIMEOUT_SECONDS)
+                except (TimeoutError, asyncio.TimeoutError):
+                    raise RuntimeError("Twitch IRC не подтвердил вход в канал.") from None
             wait = 1.6 - (time.monotonic() - self.last_sent)
             if wait > 0:
                 await asyncio.sleep(wait)
@@ -244,6 +277,8 @@ class Bot:
                         lease = self.local_context.reserve_publish(local_bundle, creative_card_id)
                         if lease is None:
                             raise LocalResultError("Локальная отсылка отменена: карточки или лимиты изменились.")
+                    if delivery is not None:
+                        delivery.write_started = True
                     writer.write((f"PRIVMSG #{self.cfg['TWITCH_CHANNEL']} :{message}\r\n").encode("utf-8"))
                 await writer.drain()
             except BaseException:
@@ -258,6 +293,9 @@ class Bot:
                              local_bundle=None, creative_card_id=None, approval=None):
         # Never hold the paid-send lock or wait for a paid request / rate-limit slot.
         # No await between the last guard and write: a redemption cannot interleave.
+        chat_ready = getattr(self, "_chat_ready", None)
+        if chat_ready is not None and not chat_ready.is_set():
+            return False
         if not valid() or self._say_lock.locked() or time.monotonic() - self.last_sent < 1.6:
             return False
         target_match = re.match(r"^@([a-z0-9_]{1,25}) ", message)
@@ -346,6 +384,7 @@ class Bot:
             recorded_review = None
             deliveries = getattr(self, 'deliveries', {})
             delivery = deliveries.get(redemption_id) or RewardDelivery(user, user_id)
+            record_id = delivery.record_id
             cancel = delivery.cancel
             sent_answer = None
             sending_answer = False
@@ -353,16 +392,22 @@ class Bot:
             scope.__enter__()
             try:
                 if cancel.is_set():
-                    record_id = await self.history_add('cancelled', viewer=user, viewer_id=user_id,
-                                                       redemption_id=redemption_id, reason='moderation_cancelled')
+                    if record_id is not None:
+                        await self.history_update(record_id, 'cancelled', reason='moderation_cancelled')
+                    else:
+                        record_id = await self.history_add('cancelled', viewer=user, viewer_id=user_id,
+                                                           redemption_id=redemption_id, reason='moderation_cancelled')
                     continue
                 refusal = self.refusal_for(user, user_id, question)
                 if refusal:
                     record_id = await self.refuse(writer, user, user_id, question, *refusal,
-                                                  redemption_id=redemption_id, delivery=delivery)
+                                                  record_id=record_id, redemption_id=redemption_id, delivery=delivery)
                     continue
-                record_id = await self.history_add("generating", viewer=user, viewer_id=user_id,
-                                                   question=question, redemption_id=redemption_id)
+                if record_id is None:
+                    record_id = await self.history_add("generating", viewer=user, viewer_id=user_id,
+                                                       question=question, redemption_id=redemption_id)
+                else:
+                    await self.history_update(record_id, "generating")
                 if current_policy().error:
                     raise SafetyBlocked(SafetyReview('error', '', ('settings_invalid',), stage='question'))
                 observed = False
@@ -398,9 +443,12 @@ class Bot:
                 history_times = tuple(self.history_times.get(key, ()))
                 autonomous = getattr(self, "autonomous", None)
                 rows = autonomous.reward_reply_snapshot() if isinstance(autonomous, Autonomous) else ()
+                source_ids: set[str] = set()
                 recent = await asyncio.to_thread(for_reward, getattr(self, "history", None), rows,
                     self.cfg.get("TWITCH_CHANNEL", ""), user, user_id, time.time(), question=question,
-                    profiles=self.ai_router.profiles if isinstance(self.ai_router, AIModelRouter) else ())
+                    profiles=self.ai_router.profiles if isinstance(self.ai_router, AIModelRouter) else (),
+                    source_ids=source_ids)
+                delivery.source_message_ids.update(source_ids)
                 origins = tuple(getattr(self, 'history_recipients', {}).get(key, ()))
                 if cancel.is_set():
                     continue
@@ -439,8 +487,10 @@ class Bot:
                     sending_answer = False
                     print("Локальный контекст: отсылка устарела; готовлю обычный ответ на награду.", flush=True)
                     await self.history_update(record_id, "skipped", reason="Локальная отсылка отменена перед отправкой.")
+                    delivery.write_started = False
                     record_id = await self.history_add("generating", viewer=user, viewer_id=user_id, question=question,
                                                        redemption_id=redemption_id)
+                    delivery.record_id = record_id
                     answer = await ask(allow_creative=False)
                     if is_local_service_output(answer):
                         raise LocalResultError("Некорректный обычный ответ после отмены локальной отсылки.")
@@ -455,6 +505,8 @@ class Bot:
                 if fragments is not None and not cancel.is_set():
                     fragments.check(answer, user_id, "public-replies", remember=True)
                 await self.history_update(record_id, "sent", sent_text=text)
+                if record_id and hasattr(self, "_recent_sends"):
+                    self._recent_sends.append((time.monotonic(), record_id))
                 if cancel.is_set():
                     continue
                 self.autonomous.remember_reply(answer, target=user, source="reward", question=question, user_id=user_id)
@@ -469,6 +521,8 @@ class Bot:
                     self.history_recipients = {}
                 recipients = self.history_recipients.setdefault(key, deque(history_recipients, maxlen=10))
                 recipients.append(user)
+                if hasattr(self, "_login_keys"):
+                    self._login_keys.setdefault(user.casefold(), set()).add(key)
                 if len(self.histories) > MAX_HISTORY_VIEWERS:
                     oldest = next(iter(self.histories))
                     del self.histories[oldest]
@@ -479,8 +533,14 @@ class Bot:
             except asyncio.CancelledError:
                 deliveries.pop(redemption_id, None)
                 cancel.set()
-                await self.history_update(record_id, "cancelled", reason="Ответ прерван при остановке или разрыве соединения.")
-                print(f"Награда {redemption_id} от {user}: ответ прерван; проверьте возврат баллов вручную.", flush=True)
+                if sent_answer is not None:
+                    await self.history_update(record_id, "sent", sent_text=sent_answer)
+                elif delivery.write_started:
+                    await self.history_update(record_id, "send_error", reason="Отправка прервана после передачи в сокет; проверьте доставку и возврат баллов вручную.")
+                    print(f"Награда {redemption_id} от {user}: отправка прервана после записи в сокет; проверьте доставку и возврат баллов вручную.", flush=True)
+                else:
+                    await self.history_update(record_id, "cancelled", reason="Ответ прерван при остановке или разрыве соединения.")
+                    print(f"Награда {redemption_id} от {user}: ответ прерван; проверьте возврат баллов вручную.", flush=True)
                 raise
             except PrivacyViolation as exc:
                 await self.safety_decision(record_id, SafetyReview("blocked", "", ("privacy_blocked",),
@@ -533,11 +593,18 @@ class Bot:
                     emit_ui("queue", size=queue.qsize(), phase="finished")
 
     async def connection(self) -> None:
+        if getattr(self, "_stop_requested", False):
+            return
         emit_ui("chat", state="connecting")
+        self._chat_ready = asyncio.Event()
+        if hasattr(self, "_recent_sends"):
+            self._recent_sends.clear()
         access_token = await asyncio.to_thread(
             get_access_token, self.cfg["TWITCH_CLIENT_ID"], self.cfg["TWITCH_BOT_NAME"],
             ROOT / ".twitch_token.json",
         )
+        if getattr(self, "_stop_requested", False):
+            return
         queue: asyncio.Queue = asyncio.Queue(maxsize=MAX_QUEUED_QUESTIONS)
         async def on_question(user: str, user_id: str, question: str, redemption_id: str) -> None:
             refusal = self.refusal_for(user, user_id, question)
@@ -545,13 +612,32 @@ class Bot:
                 await self.refuse(writer, user, user_id, question, *refusal, redemption_id=redemption_id)
                 return
             self.autonomous.interrupt()
+            if queue.full():
+                print(f"Награда {redemption_id} от {user}: очередь заполнена; проверьте возврат баллов вручную.", flush=True)
+                record_id = await self.history_add("error", viewer=user, viewer_id=user_id,
+                                                   question=safe_history_text(question),
+                                                   redemption_id=redemption_id, reason="Очередь вопросов заполнена.")
+                notice = f"@{user} очередь переполнена, сообщи владельцу канала о возврате баллов."
+                try:
+                    await self.say(writer, notice)
+                except BaseException:
+                    await self.history_update(record_id, "send_error", reason="Не удалось передать уведомление Twitch.")
+                    raise
+                await self.history_update(record_id, "error", sent_text=notice)
+                return
+            record_id = await self.history_add("queued", viewer=user, viewer_id=user_id,
+                                               question=safe_history_text(question), redemption_id=redemption_id)
             try:
                 queue.put_nowait((user, user_id, question, redemption_id))
-                self.deliveries[redemption_id] = RewardDelivery(user, user_id)
+                self.deliveries[redemption_id] = RewardDelivery(user, user_id, record_id=record_id)
             except asyncio.QueueFull:
                 print(f"Награда {redemption_id} от {user}: очередь заполнена; проверьте возврат баллов вручную.", flush=True)
-                record_id = await self.history_add("error", viewer=user, viewer_id=user_id, question=question,
-                                                   redemption_id=redemption_id, reason="Очередь вопросов заполнена.")
+                if record_id is not None:
+                    await self.history_update(record_id, "error", reason="Очередь вопросов заполнена.")
+                else:
+                    record_id = await self.history_add("error", viewer=user, viewer_id=user_id,
+                                                       question=safe_history_text(question),
+                                                       redemption_id=redemption_id, reason="Очередь вопросов заполнена.")
                 notice = f"@{user} очередь переполнена, сообщи владельцу канала о возврате баллов."
                 try:
                     await self.say(writer, notice)
@@ -571,6 +657,8 @@ class Bot:
         listener.seen_ids = self.seen_redemptions
         listener.recent_ids = self.recent_redemptions
         await listener.prepare()
+        if getattr(self, "_stop_requested", False):
+            return
         reader, writer = await asyncio.open_connection(
             "irc.chat.twitch.tv", 6697, ssl=ssl.create_default_context()
         )
@@ -579,6 +667,7 @@ class Bot:
         reader_task = None
         autonomous_task = None
         category_task = None
+        stop_task = None
         try:
             await self.send(writer, "PASS oauth:" + access_token)
             await self.send(writer, "NICK " + self.cfg["TWITCH_BOT_NAME"])
@@ -592,10 +681,10 @@ class Bot:
             autonomous_task = asyncio.create_task(self.autonomous.run())
 
             async def poll_category() -> None:
-                # Best-effort background category sync; never blocks IRC or rewards.
+                # Best-effort background category sync; never blocks IRC, rewards or opens browser OAuth.
                 while True:
                     try:
-                        token = await listener._token()
+                        token = await listener._token(interactive=False)
                         info = await asyncio.to_thread(
                             fetch_channel_info, self.cfg["TWITCH_CLIENT_ID"], token, listener.broadcaster_id
                         )
@@ -618,20 +707,26 @@ class Bot:
                         if payload := pong_payload(message):
                             await self.send(writer, "PONG " + payload)
                     elif command in ("366", "ROOMSTATE") and message.channel == self.cfg["TWITCH_CHANNEL"].casefold():
+                        self._chat_ready.set()
                         emit_ui("chat", state="ready")
                     elif (command == "JOIN" and message.channel == self.cfg["TWITCH_CHANNEL"].casefold()
                           and message.prefix.split("!", 1)[0].casefold() == self.cfg["TWITCH_BOT_NAME"].casefold()):
+                        self._chat_ready.set()
                         emit_ui("chat", state="ready")
                     elif command == "RECONNECT":
                         return
                     elif command == "NOTICE" and "Login authentication failed" in message.text:
                         raise RuntimeError("Twitch отклонил OAuth-токен")
                     elif command in ("PRIVMSG", "CLEARMSG", "CLEARCHAT"):
+                        if message.channel == self.cfg["TWITCH_CHANNEL"].casefold():
+                            self._chat_ready.set()
                         self.autonomous.receive(line)
                         event = moderation_event(line, self.cfg["TWITCH_CHANNEL"])
                         if event is not None:
                             for delivery in self.deliveries.values():
-                                if event.affects({'author': delivery.login, 'user_id': delivery.user_id}):
+                                if (event.affects({'author': delivery.login, 'user_id': delivery.user_id})
+                                        or (event.kind == "message" and event.message_id
+                                            and event.message_id in delivery.source_message_ids)):
                                     delivery.cancel.set()
                             self.fragments.clear(event.user_id or None)
                             # Reward history is also a source of AI context, even
@@ -640,20 +735,50 @@ class Bot:
                                 self.histories.clear()
                                 self.history_times.clear()
                                 self.history_recipients.clear()
+                                self._login_keys.clear()
                             elif event.kind == "user":
-                                key = event.user_id or 'login:' + event.login.casefold()
-                                self.histories.pop(key, None)
-                                self.history_times.pop(key, None)
-                                self.history_recipients.pop(key, None)
+                                keys_to_clear = set()
+                                if event.user_id:
+                                    keys_to_clear.add(event.user_id)
+                                elif event.login:
+                                    keys_to_clear.add('login:' + event.login.casefold())
+                                    keys_to_clear.update(self._login_keys.pop(event.login.casefold(), ()))
+                                    for candidate_key, recips in list(self.history_recipients.items()):
+                                        if any(r.casefold() == event.login.casefold() for r in recips):
+                                            keys_to_clear.add(candidate_key)
+                                for k in keys_to_clear:
+                                    self.histories.pop(k, None)
+                                    self.history_times.pop(k, None)
+                                    self.history_recipients.pop(k, None)
                             await asyncio.to_thread(self.history.flush_moderation)
                     elif command == "NOTICE":
-                        print("Twitch: " + message.text, flush=True)
+                        msg_id = message.tags.get("msg-id", "")
+                        if (msg_id in NEGATIVE_NOTICE_IDS
+                                and (not message.channel or message.channel == self.cfg["TWITCH_CHANNEL"].casefold())):
+                            now_mono = time.monotonic()
+                            recent_rids = [rid for ts, rid in self._recent_sends if now_mono - ts <= 10.0]
+                            if len(recent_rids) == 1:
+                                target_rid = recent_rids[0]
+                                self._recent_sends = deque(
+                                    (ts, rid) for ts, rid in self._recent_sends if rid != target_rid
+                                )
+                                await self.history_update(target_rid, "send_error",
+                                                          reason=f"Twitch отклонил отправку ({msg_id}).")
+                            print(f"Twitch отклонил сообщение ({msg_id}): {message.text}; проверьте доставку и возврат баллов вручную.", flush=True)
+                        else:
+                            print("Twitch: " + message.text, flush=True)
 
             reader_task = asyncio.create_task(read_chat())
-            done, _ = await asyncio.wait((reader_task, rewards_task, autonomous_task), return_when=asyncio.FIRST_COMPLETED)
+            watched = [worker, reader_task, rewards_task, autonomous_task]
+            if self._stop_event is not None:
+                stop_task = asyncio.create_task(self._stop_event.wait())
+                watched.append(stop_task)
+            done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
-                task.result()
+                if task is not stop_task:
+                    task.result()
         finally:
+            self._chat_ready = None
             emit_ui("chat", state="disconnected")
             emit_ui("eventsub", state="disconnected")
             self.autonomous.disconnect()
@@ -662,6 +787,9 @@ class Bot:
             self.histories.clear()
             self.history_times.clear()
             self.history_recipients.clear()
+            self._login_keys.clear()
+            if stop_task is not None:
+                stop_task.cancel()
             if autonomous_task is not None:
                 autonomous_task.cancel()
             if category_task is not None:
@@ -671,14 +799,18 @@ class Bot:
                 reader_task.cancel()
             if rewards_task is not None:
                 rewards_task.cancel()
-            await asyncio.gather(*(task for task in (worker, reader_task, rewards_task, autonomous_task, category_task) if task), return_exceptions=True)
-            self.deliveries.clear()
+            await asyncio.gather(*(task for task in (stop_task, worker, reader_task, rewards_task, autonomous_task, category_task) if task), return_exceptions=True)
             while not queue.empty():
                 user, user_id, question, redemption_id = queue.get_nowait()
-                await self.history_add("cancelled", viewer=user, viewer_id=user_id, question=question,
-                                       redemption_id=redemption_id, reason="Соединение закрыто до обработки вопроса.")
+                delivery = self.deliveries.pop(redemption_id, None)
+                if delivery is not None and delivery.record_id is not None:
+                    await self.history_update(delivery.record_id, "cancelled", reason="Соединение закрыто до обработки вопроса.")
+                else:
+                    await self.history_add("cancelled", viewer=user, viewer_id=user_id, question=question,
+                                           redemption_id=redemption_id, reason="Соединение закрыто до обработки вопроса.")
                 print(f"Награда {redemption_id} от {user}: соединение закрыто до ответа; проверьте возврат баллов вручную.", flush=True)
                 queue.task_done()
+            self.deliveries.clear()
             emit_ui("queue", size=0, phase="finished")
             writer.close()
             try:
@@ -687,17 +819,35 @@ class Bot:
                 pass
 
     async def run(self) -> None:
+        self._stop_loop = asyncio.get_running_loop()
+        self._stop_event = asyncio.Event()
+        if getattr(self, "_stop_requested", False):
+            self._stop_event.set()
         try:
-            while True:
+            while not getattr(self, "_stop_requested", False):
                 try:
                     print(f"Подключаюсь к чату #{self.cfg['TWITCH_CHANNEL']}...", flush=True)
                     await self.connection()
+                    if getattr(self, "_stop_requested", False):
+                        break
                     print("Соединение закрыто; повтор через 5 секунд", flush=True)
                 except (OSError, asyncio.IncompleteReadError) as exc:
+                    if getattr(self, "_stop_requested", False):
+                        break
                     emit_ui("chat", state="error")
                     print(f"Ошибка соединения: {exc}", flush=True)
-                await asyncio.sleep(5)
+                sleep_task = asyncio.create_task(asyncio.sleep(5))
+                stop_task = asyncio.create_task(self._stop_event.wait())
+                done, pending = await asyncio.wait((sleep_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                for task in done:
+                    if task is sleep_task:
+                        task.result()
         finally:
+            self._stop_loop = None
+            self._stop_event = None
             self.autonomous.close()
 
 

@@ -26,7 +26,7 @@ from profiles import ProfileError, save_profiles
 from profiles_gui import ProfilesEditor
 from prompt_builder_gui import PromptBuilder
 from reply_rules import ANSWER_MAX_CHARS, upgrade_generated_prompt
-from settings import load_settings, save_settings
+from settings import load_settings, load_settings_with_errors, save_settings
 from studio_shell import StudioShell
 from studio_dashboard import Dashboard
 from studio_artwork import OrbitHeader
@@ -88,10 +88,11 @@ class MainWindow(StudioShell, QMainWindow):
         self._startup_revision = self._active_revision = 0
         self._runtime = RuntimeState()
         self._active_values = {}
+        self._confirmed_context_text = ""
         self._pending_live_saves = {}
         self._seen_live_revisions = {}
         self.resize(min(self._ui_state["width"], available.width() - 24), min(self._ui_state["height"], available.height() - 48))
-        values, prompt = load_settings(self._root)
+        values, prompt, self._startup_load_errors = load_settings_with_errors(self._root)
         if all(values.get(key, "").strip() for key in ("TWITCH_CHANNEL", "TWITCH_BOT_NAME", "TWITCH_CLIENT_ID", "AI_API_KEY", "AI_MODEL", "AI_BASE_URL")):
             self._ui_state["setup_done"] = True
         self._has_saved_key = bool(values.get("AI_API_KEY"))
@@ -357,6 +358,9 @@ class MainWindow(StudioShell, QMainWindow):
         QApplication.instance().setProperty("animations", self._ui_state["animations"])
         apply_theme(QApplication.instance(), self._ui_state["theme"])
         self._navigate(PAGE_SETUP if not (self._root / ".env").exists() and not self._ui_state["setup_done"] else PAGE_ACTIVITY)
+        if self._startup_load_errors:
+            self.notice.setText(" ".join(self._startup_load_errors))
+            self.notice.show()
         self._refresh_icons()
         self._update_changes()
         self._update_prompt_count()
@@ -593,12 +597,49 @@ class MainWindow(StudioShell, QMainWindow):
         self.inspector_values["reward"].setText(source.get("TWITCH_REWARD_TITLE", "").strip() or "Не указана")
         auto = self.autonomous_page.saved
         self.dashboard.update_participation(auto)
-        self.inspector_values["autonomous"].setText(
-            ("Предпросмотр" if auto.mode == "preview" else "Публикация в чат") if auto.enabled else "Выключены")
+        if self._running_gui:
+            if self._runtime.auto_known:
+                confirmed_auto = (
+                    ("Предпросмотр" if self._runtime.auto_mode == "preview" else "Публикация в чат")
+                    if self._runtime.auto_enabled else "Выключены"
+                )
+                worker_auto_ver = self._runtime.settings.get("autonomous")
+                saved_differs = (
+                    auto.enabled != self._runtime.auto_enabled
+                    or (auto.enabled and auto.mode != self._runtime.auto_mode)
+                )
+                pending_auto = saved_differs or (
+                    worker_auto_ver is not None and worker_auto_ver != revision_id(self.autonomous_page.revision)
+                )
+                if worker_auto_ver in (revision_id("invalid"), revision_id("unavailable")):
+                    auto_text = f"{confirmed_auto} · ошибка применения"
+                elif pending_auto:
+                    auto_text = f"{confirmed_auto} · ожидается применение"
+                else:
+                    auto_text = confirmed_auto
+            else:
+                auto_text = "Ожидает подтверждения"
+        else:
+            auto_text = ("Предпросмотр" if auto.mode == "preview" else "Публикация в чат") if auto.enabled else "Выключены"
+        self.inspector_values["autonomous"].setText(auto_text)
         context = self.local_context_page.saved
         active_cards = sum(entry.enabled for entry in context.cards)
-        self.inspector_values["context"].setText(
-            f"Включён · активных карточек: {active_cards}" if context.settings.enabled else "Выключен")
+        saved_ctx_text = f"Включён · активных карточек: {active_cards}" if context.settings.enabled else "Выключен"
+        if self._running_gui:
+            worker_ctx_ver = self._runtime.settings.get("context")
+            expected_ctx_ver = revision_id(context.revision)
+            if worker_ctx_ver in (revision_id("invalid"), revision_id("unavailable")):
+                ctx_text = "Ошибка применения"
+            elif worker_ctx_ver == expected_ctx_ver:
+                self._confirmed_context_text = saved_ctx_text
+                ctx_text = saved_ctx_text
+            elif self._confirmed_context_text:
+                ctx_text = f"{self._confirmed_context_text} · ожидается применение"
+            else:
+                ctx_text = "Ожидает подтверждения"
+        else:
+            ctx_text = saved_ctx_text
+        self.inspector_values["context"].setText(ctx_text)
         self.connection_pill.setText(self.status.text())
         configured = all(source.get(key, "").strip() for key in ("TWITCH_CHANNEL", "TWITCH_BOT_NAME", "TWITCH_CLIENT_ID", "AI_API_KEY", "AI_MODEL", "AI_BASE_URL"))
         self.dashboard.setup_card.setVisible(not configured)
@@ -735,6 +776,7 @@ class MainWindow(StudioShell, QMainWindow):
         self._running_gui = running
         if not running:
             self._pending_restart = False
+            self._confirmed_context_text = ""
             self._pending_live_saves.clear()
             self._seen_live_revisions.clear()
         elif not was_running:
@@ -830,7 +872,13 @@ class MainWindow(StudioShell, QMainWindow):
         self.auth_hint.reset()
         self._set_status("Останавливается…", "stopping")
         self.stop_button.setEnabled(False)
-        self.process.terminate()
+        try:
+            self.process.write(b"STOP\n")
+            self.process.closeWriteChannel()
+        except RuntimeError:
+            pass
+        if sys.platform != "win32":
+            self.process.terminate()
         self._kill_timer.start(3000)
 
     def _kill_if_running(self) -> None:
@@ -997,8 +1045,14 @@ class MainWindow(StudioShell, QMainWindow):
         self._persist_preferences()
         self.auth_hint.reset()
         if self.process.state() != QProcess.NotRunning:
-            self.process.kill()
-            self.process.waitForFinished(1000)
+            try:
+                self.process.write(b"STOP\n")
+                self.process.closeWriteChannel()
+            except RuntimeError:
+                pass
+            if not self.process.waitForFinished(2500):
+                self.process.kill()
+                self.process.waitForFinished(1000)
         self.testing_page.shutdown()
         self.model_catalog.shutdown()
         self.prompt_builder.shutdown()

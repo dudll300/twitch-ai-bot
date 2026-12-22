@@ -168,8 +168,8 @@ def validate_document(raw: dict) -> LocalSnapshot:
     if type(defaults["enabled"]) is not bool:
         raise ValueError("Включение локального контекста должно быть переключателем.")
     for field in ("global_pause_seconds", "card_pause_seconds", "hourly_limit", "max_per_reply"):
-        if type(defaults[field]) is not int or defaults[field] < 0:
-            raise ValueError(f"{field}: нужно целое число не меньше нуля.")
+        if type(defaults[field]) is not int or defaults[field] < 0 or defaults[field] > 2_147_483_647:
+            raise ValueError(f"{field}: нужно целое число от 0 до 2147483647.")
     if defaults["max_per_reply"] > 1:
         raise ValueError("Первая версия поддерживает 0 или 1 творческую отсылку в ответе.")
     settings = LocalSettings(**defaults)

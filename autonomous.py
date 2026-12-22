@@ -104,8 +104,8 @@ def validate_settings(raw: dict) -> AutoSettings:
             or any((ord(char) < 32 and char not in "\n\r\t") or 127 <= ord(char) <= 159 for char in prompt)):
         raise ValueError("Инструкции самостоятельного режима: нужен текст до 10000 символов без управляющих знаков.")
     for key, minimum in MINIMUM_VALUES.items():
-        if type(values[key]) is not int or values[key] < minimum:
-            raise ValueError(f"{key}: нужно целое число не меньше {minimum}.")
+        if type(values[key]) is not int or values[key] < minimum or values[key] > 2_147_483_647:
+            raise ValueError(f"{key}: нужно целое число от {minimum} до 2147483647.")
     if values["check_min_seconds"] > values["check_max_seconds"]:
         raise ValueError("Минимальный интервал проверки не может быть больше максимального.")
     if values["settle_seconds"] > values["max_wait_seconds"]:
@@ -156,6 +156,8 @@ class ChatBuffer:
         self.messages = deque()
         self.sequence = 0
         self.seen = deque(maxlen=1000)
+        self._fingerprints: dict[int, bytes] = {}
+        self._co_authors: dict[int, set[tuple[str, str]]] = {}
         self.deleted = OrderedDict()
         self.cutoffs = OrderedDict()
         self.fragments = FragmentGuard()
@@ -163,7 +165,16 @@ class ChatBuffer:
     def clear(self):
         self.messages.clear()
         self.seen.clear()
+        self._fingerprints.clear()
+        self._co_authors.clear()
         self.fragments.clear()
+
+    def unique_authors(self, rows) -> set[str]:
+        authors = {row["author"] for row in rows}
+        for row in rows:
+            for co_author, _uid in self._co_authors.get(row["sequence"], ()):
+                authors.add(co_author)
+        return authors
 
     def reset_session(self):
         self.clear()
@@ -178,6 +189,19 @@ class ChatBuffer:
             removed_ids = {row.get("message_id") for row in removed}
             self.seen = deque((row for row in self.seen if row[2] not in removed_ids), maxlen=1000)
         self.messages = deque(row for row in self.messages if not event.affects(row))
+        for row in removed:
+            self._fingerprints.pop(row["sequence"], None)
+            self._co_authors.pop(row["sequence"], None)
+        if event.kind in ("all", "uncertain"):
+            self._fingerprints.clear()
+            self._co_authors.clear()
+        elif event.kind == "user":
+            for seq, co in list(self._co_authors.items()):
+                filtered = {ca for ca in co if not event.affects({"author": ca[0], "user_id": ca[1]})}
+                if filtered:
+                    self._co_authors[seq] = filtered
+                else:
+                    self._co_authors.pop(seq, None)
         ids = {row["message_id"] for row in removed if row.get("message_id")}
         if event.message_id:
             ids.add(event.message_id)
@@ -201,9 +225,15 @@ class ChatBuffer:
     def fresh(self, now, settings, *, prune=True):
         messages = self.messages if prune else self.messages.copy()
         while messages and now - messages[0]["time"] > settings.freshness_seconds:
-            messages.popleft()
+            dropped = messages.popleft()
+            if prune:
+                self._fingerprints.pop(dropped["sequence"], None)
+                self._co_authors.pop(dropped["sequence"], None)
         while len(messages) > settings.context_count:
-            messages.popleft()
+            dropped = messages.popleft()
+            if prune:
+                self._fingerprints.pop(dropped["sequence"], None)
+                self._co_authors.pop(dropped["sequence"], None)
         return list(messages)
 
     def add_irc(self, line, channel, bot_name, now, settings):
@@ -248,12 +278,26 @@ class ChatBuffer:
         while self.seen and now - self.seen[0][0] > settings.freshness_seconds:
             self.seen.popleft()
         fingerprint = hashlib.sha256(normalized.encode("utf-8")).digest()
-        if any(row[1] == fingerprint or (tags.get("id") and row[2] == tags["id"]) for row in self.seen):
+        if tags.get("id") and any(row[2] == tags["id"] for row in self.seen):
+            return False
+        if any(row[1] == fingerprint for row in self.seen):
+            # Keep copy-pasta from flooding the prompt, but still count distinct
+            # authors who asked the same thing toward min_authors.
+            if sum(row[3] == author and now - row[0] < 10 for row in self.seen) < 3:
+                for existing in reversed(self.messages):
+                    seq = existing["sequence"]
+                    if self._fingerprints.get(seq) == fingerprint:
+                        if existing["author"] != author:
+                            co = self._co_authors.setdefault(seq, set())
+                            co.add((author, uid if re.fullmatch(r"[0-9]{1,30}", uid) else ""))
+                        break
+                self.seen.append((now, fingerprint, tags.get("id", ""), author))
             return False
         if sum(row[3] == author and now - row[0] < 10 for row in self.seen) >= 3:
             return False
         self.seen.append((now, fingerprint, tags.get("id", ""), author))
         self.sequence += 1
+        self._fingerprints[self.sequence] = fingerprint
         self.messages.append({"author": author, "text": text, "time": now,
                               "sequence": self.sequence,
                               "user_id": tags.get("user-id", "") if re.fullmatch(r"[0-9]{1,30}", tags.get("user-id", "")) else "",
@@ -308,7 +352,18 @@ def _selector_floor(ttl):
 
 def _generator_floor(ttl):
     # Keep time for both writing and publication review at normal TTLs.
-    return min(4, ttl // 6 + 1) if ttl >= 15 else 0
+    return min(7, ttl // 4) if ttl >= 15 else 0
+
+
+def _review_floor(ttl):
+    # Avoid spending a doomed HTTP review when only 1–2 seconds remain at normal TTLs.
+    return min(3, ttl // 10) if ttl >= 15 else 0
+
+
+def _review_reserve(ttl):
+    # On normal 25s+ TTLs, prevent a slow generator call from eating the last
+    # seconds needed for publication review.
+    return 5.0 if ttl >= 25 else 0.0
 
 
 def _age_ms(seconds):
@@ -617,6 +672,17 @@ class Autonomous:
         return (self.batch_started is not None and now - self.last_message_at < self.settings.settle_seconds
                 and now - self.batch_started < self.settings.max_wait_seconds)
 
+    def _quota_short_for_cycle(self, now, requests):
+        """On normal hourly budgets, avoid starting a 3-call cycle with <3 slots left."""
+        limit = self.settings.request_hourly_limit
+        if len(requests) >= limit:
+            return True
+        if limit < 6:
+            return False
+        ttl = self.settings.reply_ttl_seconds
+        still_active = sum(1 for t in requests if now + ttl - t < 3600)
+        return limit - still_active < 3
+
     def _check_reason(self, now, quota, requests, *, new_context=True, scheduled=False):
         """Only the scheduler waits for a new batch, an idle worker and the next check."""
         settings = self.settings
@@ -634,7 +700,7 @@ class Autonomous:
             return "settings_invalid"
         if scheduled and self._checking():
             return "checking"
-        if new_context and len(requests) >= settings.request_hourly_limit:
+        if new_context and self._quota_short_for_cycle(now, requests):
             return "quota_exhausted"
         if len(quota) >= settings.hourly_limit:
             return "publication_quota_exhausted"
@@ -649,7 +715,7 @@ class Autonomous:
             return "no_messages"
         if len(rows) < settings.min_messages:
             return "min_messages"
-        if len({row["author"] for row in rows}) < settings.min_authors:
+        if len(self.buffer.unique_authors(rows)) < settings.min_authors:
             return "min_authors"
         if scheduled and self._settling(now):
             return "settling"
@@ -728,10 +794,12 @@ class Autonomous:
             if len(self.requests) >= self.settings.request_hourly_limit:
                 raise RequestCancelled(code='quota_exhausted')
             selecting = request_trace is not None and request_trace.stage == 'selector_request'
+            generating = selected_plan is not None or (request_trace is not None and request_trace.stage == 'generator_request')
+            reviewing = request_trace is not None and request_trace.stage == 'review_request'
             ttl = self.settings.reply_ttl_seconds
-            floor = _selector_floor(ttl) if selecting else 0
-            if selected_plan is not None or (request_trace is not None and request_trace.stage == 'generator_request'):
-                floor = _generator_floor(ttl)
+            floor = (_selector_floor(ttl) if selecting else
+                     _generator_floor(ttl) if generating else
+                     _review_floor(ttl) if reviewing else 0)
             considers_greeting = selecting and request_trace.considers_greeting
             channel = (self.cfg.get('TWITCH_CHANNEL', '') if channel is None else channel).casefold()
             if considers_greeting and not self.greeting_ready(channel):
@@ -794,8 +862,11 @@ class Autonomous:
                     raise RequestCancelled(code='quota_storage_error') from None
                 self.requests = previous
                 raise RequestCancelled(code=code)
-            # The transport applies its own timeout cap. Preserve the full TTL
-            # for distinguishing a short deadline from an upstream timeout.
+            # The transport applies its own timeout cap. Reserve time for review
+            # when generation starts with plenty of TTL on normal windows.
+            reserve = _review_reserve(ttl) if generating else 0.0
+            if reserve and remaining > 15.0:
+                return max(15.0, remaining - reserve)
             return remaining
 
     def before_generation(self, plan, messages, new_ids, generation, cancel, window, request_trace=None):
@@ -804,6 +875,8 @@ class Autonomous:
                            + self.settings.reply_ttl_seconds)
             decision = Decision("reply", target=plan.target, basis=plan.basis, reason=plan.reason)
             remaining = window.remaining(self.clock(), self.monotonic_clock())
+            if request_trace is not None:
+                request_trace.metadata["ttl_left_ms"] = _age_ms(remaining)
             if remaining <= 0 or remaining < _generator_floor(self.settings.reply_ttl_seconds):
                 raise RequestCancelled(code='ttl_expired')
             if cancel.is_set() or generation != self.generation or set(plan.basis).intersection(self.consumed_ids):
@@ -1006,7 +1079,7 @@ class Autonomous:
                                 raise ParticipationError('autonomous_review_context') from None
                             approval = await asyncio.to_thread(review_candidate, self.cfg, pending.answer_model or self.cfg.get("AI_MODEL", ""), text,
                                 kind="autonomous", target=decision.target, context=scene, limit=min(self.settings.max_chars, 450),
-                                before_request=lambda: self.before_request(pending.generation, pending.cancel, pending.window, pending.local_snapshot),
+                                before_request=lambda: self.before_request(pending.generation, pending.cancel, pending.window, pending.local_snapshot, pending.request_trace),
                                 cancelled=lambda: not current(), request_trace=pending.request_trace,
                                 cancellation_reason=lambda: cancellation_reason('cancelled'))
                             if pending.review_ref is not None:
@@ -1133,12 +1206,13 @@ class Autonomous:
             self.emit_status()
             return
         if not self.eligible():
-            if len(self.requests) >= self.settings.request_hourly_limit or len(self.quota) >= self.settings.hourly_limit:
+            quota_short = self._quota_short_for_cycle(now, self.requests)
+            if quota_short or len(self.quota) >= self.settings.hourly_limit:
                 first_skip = not self.quota_checked
                 self.quota_skips += max(0, self.buffer.sequence - max(self.last_checked, self.quota_checked))
                 self.quota_checked = self.buffer.sequence
                 if first_skip and self.quota_skips:
-                    reason = ('quota_exhausted' if len(self.requests) >= self.settings.request_hourly_limit
+                    reason = ('quota_exhausted' if quota_short
                               else 'publication_quota_exhausted')
                     await self.record_selector_skip(reason)
                     self.emit_status("skipped", reason)

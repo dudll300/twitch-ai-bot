@@ -230,7 +230,7 @@ def parse_generated_cards(
     filtered_stop = 0
     filtered_collision = 0
 
-    for item in raw_cards:
+    for idx, item in enumerate(raw_cards):
         if not isinstance(item, dict):
             skipped += 1
             continue
@@ -249,7 +249,7 @@ def parse_generated_cards(
             warnings.append(f"Пропущена «{name}»: название или алиас уже заняты.")
             continue
         if len(cards) >= remaining:
-            skipped += 1
+            skipped += len(raw_cards) - idx
             warnings.append(f"Лимит словаря ({MAX_CARDS} карточек): часть новых карточек не поместилась.")
             break
 
@@ -345,6 +345,20 @@ def export_cards_json(document) -> str:
     return json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
 
 
+def _parse_import_bool(value, default: bool) -> bool:
+    if value is None:
+        return default
+    if type(value) is bool:
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().casefold()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+    return default
+
+
 def parse_import_cards(raw_text: str, existing_cards=()) -> CardBuildResult:
     """Import cards from full local-context.json or a standalone card-pack JSON."""
     payload = raw_text.encode("utf-8")
@@ -372,7 +386,7 @@ def parse_import_cards(raw_text: str, existing_cards=()) -> CardBuildResult:
     warnings = []
     skipped = 0
 
-    for item in incoming:
+    for idx, item in enumerate(incoming):
         if not isinstance(item, dict):
             skipped += 1
             continue
@@ -388,7 +402,7 @@ def parse_import_cards(raw_text: str, existing_cards=()) -> CardBuildResult:
             warnings.append(f"Пропущена «{name}»: карточка с таким названием или алиасом уже есть.")
             continue
         if len(cards) >= remaining:
-            skipped += 1
+            skipped += len(incoming) - idx
             warnings.append(f"Лимит словаря ({MAX_CARDS} карточек): часть карточек из файла не добавлена.")
             break
 
@@ -423,8 +437,8 @@ def parse_import_cards(raw_text: str, existing_cards=()) -> CardBuildResult:
         situations = _sanitize_multiline(item.get("situations", ""), FIELD_LIMITS["situations"])
         avoid = _sanitize_multiline(item.get("avoid", ""), FIELD_LIMITS["avoid"])
         example = _sanitize_multiline(item.get("example", ""), FIELD_LIMITS["example"])
-        enabled = bool(item.get("enabled", True))
-        allow_situational = bool(item.get("allow_situational", False)) and bool(situations)
+        enabled = _parse_import_bool(item.get("enabled", True), True)
+        allow_situational = _parse_import_bool(item.get("allow_situational", False), False) and bool(situations)
 
         used_terms.add(name_norm)
         for alias in clean_aliases:

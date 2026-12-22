@@ -107,7 +107,25 @@ def _reference(question, candidates, profiles=(), reply_id=""):
                                                                   person["login"], person["user_id"])]
 
 
-def for_reward(store, rows, channel, login, user_id, now, *, question="", profiles=(), reply_id=""):
+def _extract_source_ids(row):
+    ids = set()
+    if isinstance(row, dict):
+        mid = row.get("message_id", "")
+        if isinstance(mid, str) and mid:
+            ids.add(mid)
+        for mid in row.get("source_message_ids", ()):
+            if isinstance(mid, str) and mid:
+                ids.add(mid)
+        for src in row.get("source_rows", ()):
+            if isinstance(src, dict) and isinstance(src.get("message_id"), str) and src["message_id"]:
+                ids.add(src["message_id"])
+        for basis in row.get("basis_messages", ()):
+            if isinstance(basis, dict) and isinstance(basis.get("message_id"), str) and basis["message_id"]:
+                ids.add(basis["message_id"])
+    return ids
+
+
+def for_reward(store, rows, channel, login, user_id, now, *, question="", profiles=(), reply_id="", source_ids=None):
     """Called only by the Twitch reward worker, never offline testing or the GUI."""
     candidates = list(rows)
     if store is not None:
@@ -116,8 +134,16 @@ def for_reward(store, rows, channel, login, user_id, now, *, question="", profil
         except Exception:
             # Optional history is best effort; never expose a database error/body.
             pass
+    row_sources = {}
+    for row in candidates:
+        value = public_reply(row, now, channel=channel)
+        if value is not None:
+            row_sources.setdefault((value["time"], value["text"]), set()).update(_extract_source_ids(row))
     personal = recent_personal_replies(candidates, login, user_id, now, channel=channel)
     if not question and not reply_id:
+        if source_ids is not None:
+            for item in personal:
+                source_ids.update(row_sources.get((item["time"], item["text"]), ()))
         return personal
     if store is not None:
         try:
@@ -130,6 +156,7 @@ def for_reward(store, rows, channel, login, user_id, now, *, question="", profil
         value = public_reply(row, now, channel=channel)
         if value is None:
             continue
+        row_sources.setdefault((value["time"], value["text"]), set()).update(_extract_source_ids(row))
         recipient = value["recipient"]
         identity = recipient["user_id"] or recipient["login"].casefold()
         if any(saved_identity == identity and saved_text == value["text"] and abs(saved_time - value["time"]) <= 2
@@ -154,4 +181,8 @@ def for_reward(store, rows, channel, login, user_id, now, *, question="", profil
     unique = {}
     for value in combined:
         unique[(value["time"], value["text"])] = value
-    return tuple(sorted(unique.values(), key=lambda row: row["time"]))[:PUBLIC_REPLY_LIMIT]
+    selected = tuple(sorted(unique.values(), key=lambda row: row["time"]))[:PUBLIC_REPLY_LIMIT]
+    if source_ids is not None:
+        for item in selected:
+            source_ids.update(row_sources.get((item["time"], item["text"]), ()))
+    return selected

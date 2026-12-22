@@ -175,11 +175,14 @@ class ViewerContext:
 def related_context(profiles, text, memory_data=None, *, sender_profile=None, participants=(), include_personal=True):
     """Mentions are references to people; they never authenticate the sender."""
     matches, extra_names = [], []
+    participant_ids = {}
     for participant in participants:
         login, user_id = participant["author"], participant.get("user_id", "")
         profile = profile_for(profiles, login, user_id)
         if profile is not None:
             index = next(i for i, row in enumerate(profiles) if row is profile)
+            if user_id and not profile["user_id"]:
+                participant_ids[index] = user_id
             matches.append(Match(index, login, "автор по Twitch ID" if user_id and profile["user_id"] else "автор по логину"))
             extra_names.append((index, login))
     recognition = recognize_mentions(profiles, text, extra_names)
@@ -196,7 +199,8 @@ def related_context(profiles, text, memory_data=None, *, sender_profile=None, pa
             diagnostics.append(f"{title}: {evidence}; профиль отправителя уже учтён.")
             continue
         personal = profile["prompt"] if include_personal and profile["enabled"] else ""
-        card = viewer_for(memory_data, profile["login"], profile["user_id"]) if memory_data is not None else None
+        effective_uid = profile["user_id"] or participant_ids.get(index, "")
+        card = viewer_for(memory_data, profile["login"], effective_uid) if memory_data is not None else None
         keys = ("facts", "jokes", "avoid") if include_personal else ("facts", "avoid")
         notes = {key: card[key] for key in keys} if card is not None else {}
         diagnostics.append(f"{title}: {evidence}; " +

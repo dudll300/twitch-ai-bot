@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 
-VERSION = "0.9.3"
+VERSION = "0.9.5"
 
 
 def app_title():

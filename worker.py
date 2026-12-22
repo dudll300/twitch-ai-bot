@@ -1,16 +1,36 @@
 """Console worker used by the packaged GUI to keep logs visible in its window."""
 
 import asyncio
+import os
 import sys
+import threading
 
 from bot import Bot, config
 from app_version import log_startup
+from process_output import parent_input
 from runtime_events import UiEventEmitter, install_ui_events, emit_ui
+
+
+def _start_stdin_stop_watcher(bot: Bot) -> None:
+    """Stop the bot cleanly when the parent GUI sends STOP or closes stdin."""
+    def watch() -> None:
+        try:
+            with parent_input() as stream:
+                while True:
+                    line = stream.readline()
+                    if not line or line.strip().upper() == b"STOP":
+                        bot.request_stop()
+                        return
+        except OSError:
+            return
+
+    threading.Thread(target=watch, name="worker-stop-ipc", daemon=True).start()
 
 
 def main() -> int:
     try:
         log_startup()
+        stop_on_stdin = bool(os.environ.pop("TWITCH_AI_STOP_STDIN", ""))
         if sys.argv[1:] == ["--self-test"]:
             Bot(config())
             print("WORKER_READY", flush=True)
@@ -27,6 +47,8 @@ def main() -> int:
         bot.safety_store.snapshot()
         bot.local_context.snapshot()
         bot.autonomous.emit_status()
+        if stop_on_stdin:
+            _start_stdin_stop_watcher(bot)
         asyncio.run(bot.run())
     except (ValueError, RuntimeError) as exc:
         print(exc, flush=True)
