@@ -13,7 +13,10 @@ import ai_client
 import autonomous as auto
 from conversation_roles import ROLE_RULES, SourceRole
 from conversation_scene import HELPLESS_DISCLAIMER, PERSONAL, build_scene, contradicts_scene, reconcile_plan
-import history_gui
+try:
+    import history_gui
+except ImportError:
+    history_gui = None
 from local_context import validate_document
 from message_history import MessageHistory
 import participation as part
@@ -222,11 +225,12 @@ class SelectorDiagnosticsAndContextTests(unittest.TestCase):
             self.assertEqual(meta["local_cards_enabled"], 1)
             self.assertEqual(meta["local_direct"], 1)
             self.assertEqual(meta["ttl_limited"], 1)
-            rendered = history_gui.format_diagnostics([saved])
-            self.assertIn("карточек включено: 1", rendered)
-            self.assertIn("совпало карточек: 1", rendered)
-            self.assertIn("таймаут ограничен TTL", rendered)
-            self.assertIn("несвязных групп в плане: 2", rendered)
+            if history_gui is not None:
+                rendered = history_gui.format_diagnostics([saved])
+                self.assertIn("карточек включено: 1", rendered)
+                self.assertIn("совпало карточек: 1", rendered)
+                self.assertIn("таймаут ограничен TTL", rendered)
+                self.assertIn("несвязных групп в плане: 2", rendered)
 
 
 class BudgetQuotaAndTimeoutTests(unittest.TestCase):

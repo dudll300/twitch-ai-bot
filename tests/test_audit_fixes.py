@@ -14,12 +14,17 @@ from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QMessageBox
+try:
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    import gui
+    HAS_QT = True
+except ImportError:
+    QApplication = QMessageBox = gui = None
+    HAS_QT = False
 
 import ai_client
 import autonomous
 import bot
-import gui
 import local_context
 import settings
 import twitch_auth
@@ -464,6 +469,7 @@ class ContextAutonomyAndImportTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, name)
 
 
+@unittest.skipUnless(HAS_QT, "PySide6 is not installed")
 class UIInspectorAndStartupRecoveryTests(unittest.TestCase):
     def test_u01_inspector_shows_confirmed_mode_while_worker_pending(self):
         app = QApplication.instance() or QApplication([])
