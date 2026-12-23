@@ -349,15 +349,21 @@ MAX_COMPLETION_RESPONSE_BYTES = 10 * 1024 * 1024
 
 def _read_response_json(response, deadline: float, *, max_bytes: int = MAX_COMPLETION_RESPONSE_BYTES):
     """Read a JSON HTTP body bounded by a monotonic wall-clock deadline and size cap."""
-    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
     chunks = []
     total = 0
     while True:
+        if getattr(response, "isclosed", lambda: False)():
+            break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("AI API response exceeded total wall-clock deadline")
+        sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
         if sock is not None and hasattr(sock, "settimeout"):
-            sock.settimeout(remaining)
+            if not hasattr(sock, "fileno") or sock.fileno() != -1:
+                try:
+                    sock.settimeout(remaining)
+                except OSError:
+                    pass
         chunk = response.read(65536)
         if not chunk:
             break
@@ -395,9 +401,12 @@ def _exchange(request, timeout, api_key, cancel):
         try:
             response = urllib.request.urlopen(request, timeout=timeout)
         except urllib.error.HTTPError as error:
-            with error:
+            try:
                 watch(error.fp)
                 return None, error.code, http_error_detail(error, api_key)
+            finally:
+                if error.fp is not None:
+                    error.close()
         with response as body:
             watch(body)
             return _read_response_json(body, deadline), None, ""
