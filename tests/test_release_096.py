@@ -402,3 +402,41 @@ class LiveSessionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(job, return_exceptions=True)
         self.assertEqual(fixture.history.page()['rows'][0]['status'], "send_error")
         self.assertTrue(fixture.history.safety_recent()[0]["twitch_attempted"])
+
+    async def test_quiet_chat_sends_keepalive_ping_and_preserves_autonomous_buffer(self):
+        reader = asyncio.StreamReader()
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        autonomous.save_settings(self.root / "autonomous.json", autonomous.AutoSettings(enabled=True))
+        app = bot.Bot(CFG)
+        self.addCleanup(app.autonomous.close)
+        with patch.object(bot.asyncio, "open_connection", AsyncMock(return_value=(reader, writer))), \
+                patch.object(bot, "IRC_PING_INTERVAL", .04), \
+                patch.object(bot, "IRC_PONG_TIMEOUT", .5):
+            task = asyncio.create_task(app.connection())
+            try:
+                await self.until(lambda: any(c.args[0].startswith(b"JOIN #room") for c in writer.write.call_args_list))
+                reader.feed_data(b":tmi.twitch.tv ROOMSTATE #room\r\n"
+                                 b"@id=m1;user-id=1 :alice!a@b PRIVMSG #room :Quiet chat message\r\n")
+                await self.until(lambda: len(app.autonomous.buffer.messages) == 1)
+                await self.until(lambda: any(c.args[0] == b"PING :tmi.twitch.tv\r\n"
+                                             for c in writer.write.call_args_list))
+                reader.feed_data(b":tmi.twitch.tv PONG tmi.twitch.tv :tmi.twitch.tv\r\n")
+                await asyncio.sleep(.02)
+                self.assertFalse(task.done())
+                self.assertEqual(len(app.autonomous.buffer.messages), 1)
+                self.assertEqual(app.autonomous.buffer.messages[0]["text"], "Quiet chat message")
+            finally:
+                reader.feed_eof()
+                await asyncio.wait_for(task, 5)
+
+    async def test_dead_irc_without_pong_times_out_after_keepalive_ping(self):
+        reader = asyncio.StreamReader()
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        app = bot.Bot(CFG)
+        self.addCleanup(app.autonomous.close)
+        with patch.object(bot.asyncio, "open_connection", AsyncMock(return_value=(reader, writer))), \
+                patch.object(bot, "IRC_PING_INTERVAL", .04), \
+                patch.object(bot, "IRC_PONG_TIMEOUT", .05):
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(app.connection(), 2)
+        self.assertTrue(any(c.args[0] == b"PING :tmi.twitch.tv\r\n" for c in writer.write.call_args_list))

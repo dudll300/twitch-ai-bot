@@ -92,6 +92,7 @@ class QualityGuardRegressionTests(unittest.TestCase):
         # Regression for #1960 ("как поживаете ?").
         for text in ("как поживаете ?", "как поживаешь?", "Как настроение?", "как делишки"):
             self.assertEqual(message_kind(text), "wellbeing", text)
+        self.assertEqual(message_kind("добри утра!"), "greeting")
         rows = [_msg(3, "nikaame", "как поживаете ?")]
         hints = (SourceRole(3, "unknown"),)
         blocked = gate_candidates(rows, {3}, hints, greeting_ready=False)
@@ -112,6 +113,24 @@ class QualityGuardRegressionTests(unittest.TestCase):
         for label in ("Главное — …", "Судя по…", "Ага,…", "— уже…", "Вот так и начинается…", "Сначала …, а потом…"):
             self.assertIn(label, hints)
         self.assertNotIn("SECRET_", " ".join(hints))
+
+    def test_selector_rules_restore_positive_participation_and_chain_first_order(self):
+        rows = [_msg(10, "alice", "Сходил в шарагу впервые за два месяца и заболел", t=1000.0)]
+        plan = {
+            "version": 2, "action": "silent", "reason": "no_reason",
+        }
+        captured = []
+        def fake_complete(cfg, model, messages, **kwargs):
+            captured.append(messages)
+            return json.dumps(plan)
+        with patch("participation.request_completion", side_effect=fake_complete):
+            part.request_decision(CFG, rows, auto.AutoSettings(), new_ids={10})
+        rules = " ".join(m["content"] for m in captured[0] if m["role"] == "system")
+        self.assertIn("событие, эмоция, история", rules)
+        self.assertIn("выбирай reply, не отмалчивайся без причины", rules)
+        self.assertIn("не переноси факты из невыбранных сообщений", rules)
+        self.assertLess(rules.index("Сначала найди начало мысли"), rules.index("Для одной самодостаточной мысли"))
+        self.assertNotIn("личные диалоги двух зрителей", rules)
 
 
 class SelectorDiagnosticsAndContextTests(unittest.TestCase):

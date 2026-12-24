@@ -58,6 +58,8 @@ NEGATIVE_NOTICE_IDS = frozenset({
 })
 CHAT_JOIN_TIMEOUT_SECONDS = 15.0
 IRC_WRITE_TIMEOUT = 10.0
+IRC_PING_INTERVAL = 240.0
+IRC_PONG_TIMEOUT = 30.0
 IRC_IDLE_TIMEOUT = 360.0
 _REWARD_WORKERS = BoundedWorkers("reward-generation", 3)
 
@@ -850,7 +852,21 @@ class Bot:
 
             category_task = asyncio.create_task(poll_category())
             async def read_chat() -> None:
-                while raw := await asyncio.wait_for(reader.readline(), IRC_IDLE_TIMEOUT):
+                awaiting_pong = False
+                while True:
+                    timeout = (min(IRC_PONG_TIMEOUT, IRC_IDLE_TIMEOUT) if awaiting_pong
+                               else min(IRC_PING_INTERVAL, IRC_IDLE_TIMEOUT))
+                    try:
+                        raw = await asyncio.wait_for(reader.readline(), timeout)
+                    except asyncio.TimeoutError:
+                        if awaiting_pong:
+                            raise
+                        await self.send(writer, "PING :tmi.twitch.tv")
+                        awaiting_pong = True
+                        continue
+                    if not raw:
+                        break
+                    awaiting_pong = False
                     line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                     message = parse_irc(line)
                     if message is None or message.malformed and message.command not in ("CLEARMSG", "CLEARCHAT"):

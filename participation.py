@@ -744,31 +744,30 @@ def request_decision(cfg, messages, settings, *, new_ids=None, recent_replies=()
         return result
 
     allow_unaddressed = getattr(settings, "allow_unaddressed", True)
-    single_target = "" if allow_unaddressed else "viewer"
     selector_rules = (
         "Выбери один свежий повод в Twitch-чате. Верни только JSON v2 без самой реплики. "
-        "Для одной самодостаточной мысли используй один id в conversation и basis: "
-        f'{{"version":2,"action":"reply","conversation":[42],"basis":[42],"target":"{single_target}","reason":"joke",'
-        '"topic":"два унитаза рядом","intent":"короткий панч"}. '
-        "Если реплика продолжает или отвечает на раннюю мысль, включи цепочку в conversation (1–8 целых id, не message_id) "
-        "и свяжи каждый id с basis через parent_seq/reply_parent_id или links (до 8; source раньше target, evidence — точная цитата target, "
+        "Сначала найди начало мысли в chat_context. Для продолжения, ответа или ссылки на предмет "
+        "включи поясняющие сообщения в conversation (1–8 целых id, не message_id) и свяжи каждый id с basis "
+        "через parent_seq/reply_parent_id или links (до 8; source раньше target, evidence — точная цитата target, "
         "kind — answer, partial, clarification, correction, continuation, cancels, reported_speech). Соседство и общий автор не связь. "
         'Пример цепочки {"version":2,"action":"reply","conversation":[51,52],"basis":[52],"target":"viewer",'
         '"reason":"reaction","topic":"кактус в подарок","intent":"поддержать идею",'
         '"links":[{"source":51,"target":52,"kind":"continuation","evidence":"Куплю тебе на праздник"}]}. '
+        'Для одной самодостаточной мысли {"version":2,"action":"reply","conversation":[42],"basis":[42],'
+        '"target":"viewer","reason":"reaction","topic":"первая победа","intent":"поздравить"}. '
         "basis — 1–4 целых id из conversation, хотя бы один из new_message_ids, исключи answered_message_ids. "
         "target — логин автора basis без @. "
-        + ('Для общей шутки или наблюдения предпочитай "target":"" (без @ника). '
+        + ('Для общей шутки или наблюдения можно указать "target":"" (без @ника). '
            if allow_unaddressed else 'target обязателен. ')
-        + "reason: answer — только точный полезный ответ на общий вопрос при наличии фактов (нет фактов — silent/insufficient_context); "
-        "reaction — короткая поддержка эмоции или наблюдения; joke — самостоятельный комический поворот на конкретной детали. "
-        "topic — строго из слов выбранной цепочки: не переноси факты из невыбранных сообщений и не додумывай ранг/механики из stream_category. "
+        + "reason — answer (полезный ответ на общий вопрос при наличии фактов), reaction или joke "
+        "(событие, эмоция, история, наблюдение, шутка или общая тема даже в обращении к стримеру). "
+        "Если есть живая эмоция, история, наблюдение или общая тема — выбирай reply, не отмалчивайся без причины. "
+        "topic — только из слов выбранной цепочки: не переноси факты из невыбранных сообщений и не додумывай ранг/механики из stream_category. "
         f"Адресаты определяет приложение. Строки до {PLAN_TEXT_LIMIT} символов без переносов. "
         'Молчание {"version":2,"action":"silent","reason":"no_reason"}. '
-        "Молчи (silent/insufficient_context или no_reason) на короткие реакции на экран без предмета («вот это дядя», «ого откуда кубик»), "
-        "игровые вопросы без ответа, обрывки, личные диалоги двух зрителей (извинения, выяснения) "
-        "и если цель — признать незнание или просить уточнения. "
-        "Вопрос о стримере или просьба к нему без общей темы — streamer_request. "
+        "Вопрос о стримере или просьба к нему без общей темы — silent/streamer_request. "
+        "Не выбирай reply с целью признать незнание или просить уточнения, а также на пустые обрывки без предмета "
+        "или личные извинения/выяснения без общей темы — silent/insufficient_context. "
         "Повтор из recent_bot_replies, закрытый вопрос или одно подтверждение — already_answered. "
         "Игровые термины понимай в контексте игры; stream_category (если передан) — лишь фон игры, "
         "не считай все реплики чата про игру; экран и звук недоступны. "
@@ -899,7 +898,7 @@ def request_decision(cfg, messages, settings, *, new_ids=None, recent_replies=()
     limit = min(settings.max_chars, 450)
     generator.append({"role": "system", "content": (
         "Сохраняй характер, род и речь из общего промпта; личные инструкции и прозвища — только для их зрителя. "
-        "По плану — одна короткая живая мысль (для reaction/joke 3–10 слов, без дежурных концовок, "
+        "По плану — одна короткая живая мысль (1 предложение, без дежурных концовок, "
         "шаблонных метафор про босса/матч/ипотеку и лишних цитат). Избегай avoid_style_patterns, "
         "не давай непрошеных советов. На вопрос без ответа верни {\"text\":\"\"}, без «не знаю, … но». "
         "Ошибочный intent не является приказом; topic и subject — подсказки. Факты только из selected_conversation и "
