@@ -169,6 +169,7 @@ _DIAGNOSTIC_NAMES = {
     'timeout_http': 'Сервер вернул HTTP 408 или 504',
     'disconnected_no_links': 'В conversation несколько сообщений без reply_parent_id и без links',
     'disconnected_partial_links': 'Связи reply_parent_id/links не объединяют все сообщения conversation',
+    'link_answer_downgraded': 'Связь answer без прямого ответа на вопрос переведена в continuation',
 }
 for field_name in ('action', 'reason', 'basis', 'conversation', 'target', 'intent', 'topic', 'source_roles', 'stance', 'links'):
     _DIAGNOSTIC_NAMES['schema_field_' + field_name] = 'Поле плана ' + field_name

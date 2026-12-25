@@ -27,6 +27,7 @@ from safety_settings import link_prompt
 from recent_context import PUBLIC_REPLY_LIMIT
 
 AI_REQUEST_TIMEOUT_SECONDS = 20
+AI_GENERATOR_TIMEOUT_SECONDS = 25
 
 
 def completion_limit_parameter(model):
@@ -447,7 +448,8 @@ def request_completion(cfg: dict[str, str], model: str, messages: list[dict], *,
     if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
             or not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
         raise ValueError("Некорректное время ожидания AI API.")
-    timeout_seconds = min(timeout_seconds, AI_REQUEST_TIMEOUT_SECONDS)
+    timeout_cap = AI_GENERATOR_TIMEOUT_SECONDS if request_stage == "generator" else AI_REQUEST_TIMEOUT_SECONDS
+    timeout_seconds = min(timeout_seconds, timeout_cap)
     if trace is not None:
         trace.stage = request_stage + "_request"
     messages = protected_messages(messages)

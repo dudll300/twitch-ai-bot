@@ -9,6 +9,22 @@ from viewer_recognition import normalized_name, recognize_mentions
 
 KINDS = {"bot", "owner", "viewer", "group", "unknown"}
 DIRECT_REQUEST = r"(?:потерпи|подожди|ответь|скажи|покажи|посмотри|объясни|дай|сделай|пожалуйста)"
+_PRAISE_WORD = re.compile(
+    r"\b(?:спасиб\w*|спс|сяб\w*|благодар\w*|молодец|молодц\w*|умниц\w*|умничк\w*|"
+    r"хорош\w*|красав\w*|легенд\w*|лучш\w*|гени\w*|милашк\w*|любл\w*|обожа\w*|"
+    r"респект\w*|браво|топ\w*|крут\w*|база|выручил\w*|помог\w*|классн\w*|огнищ\w*|зач[её]т\w*|"
+    r"сладк\w*|зайк\w*|солнышк\w*)\b", re.I)
+_GRATITUDE_WORD = re.compile(
+    r"\b(?:спасиб\w*|спс|сяб\w*|благодар\w*|выручил\w*|помог\w*)\b", re.I)
+_EXPLICIT_CHAT_BOT = re.compile(
+    r"\b(?:ботик\w*|ботяр\w*|ботян\w*|ботя|нейронк\w*|нейросет\w*)\b", re.I)
+_BARE_BOT = re.compile(r"\bбот(?:[ауе]|ом)?\b", re.I)
+_BARE_BOT_VOCATIVE = re.compile(r"(?:^\s*бот\s*[,!:]|,\s*бот(?:\s*[,!?:]|\s*$))", re.I)
+_BOT_NEGATIVE = re.compile(
+    r"\b(?:не\s+(?:молодец|лучш\w*|хорош\w*|помог\w*|выручил\w*|топ\w*|крут\w*)|"
+    r"туп\w*|глуп\w*|сломал\w*|фид\w*|слил\w*|беси\w*|заткн\w*|молч\w*|надоел\w*|хватит)\b", re.I)
+_GAME_BOT_CONTEXT = re.compile(
+    r"\b(?:в\s+(?:тиме|команде|катке|игре|матче)|против\s+бот\w*|с\s+ботами|на\s+ботах|боты\b)", re.I)
 
 ROLE_RULES = (
     "Если target задан, обращайся к нему напрямую («ты/вы»), не говори о target в 3-м лице "
@@ -94,7 +110,28 @@ def _person(people, login="", user_id=""):
     return matches[0] if len(matches) == 1 else None
 
 
-def source_hint(row, identities):
+def _bot_praise_cue(text: str, identities: dict, *, recent_bot_reply: bool = False):
+    if (len(text) > 140 or not _PRAISE_WORD.search(text)
+            or _BOT_NEGATIVE.search(text) or _GAME_BOT_CONTEXT.search(text)):
+        return None
+    bot = next((p for p in identities.get("people", ()) if p.get("kind") == "bot"), None)
+    if bot is None:
+        return None
+    bot_mentions = recognize_mentions([bot], text)
+    if bot_mentions.matches and not bot_mentions.ambiguous:
+        exact = [m for m in bot_mentions.matches if not m.method.startswith("опечатка")]
+        if exact:
+            return bot, exact[0].text
+    explicit = _EXPLICIT_CHAT_BOT.search(text)
+    if explicit is not None:
+        return bot, explicit.group(0)
+    bare = _BARE_BOT.search(text)
+    if bare is not None and (recent_bot_reply or _GRATITUDE_WORD.search(text) or _BARE_BOT_VOCATIVE.search(text)):
+        return bot, bare.group(0)
+    return None
+
+
+def source_hint(row, identities, *, recent_bot_reply: bool = False):
     people = identities["people"]
     reply_hint = None
     parent_login, parent_id = row.get("reply_parent_login", ""), row.get("reply_parent_user_id", "")
@@ -137,14 +174,26 @@ def source_hint(row, identities):
         return SourceRole(row["sequence"], "group", evidence="обращение к группе")
     if reply_hint is not None:
         return reply_hint
+    praise = _bot_praise_cue(text, identities, recent_bot_reply=recent_bot_reply)
+    if praise is not None:
+        bot_person, cue = praise
+        return SourceRole(row["sequence"], "bot", bot_person["login"], bot_person["user_id"], cue)
     return SourceRole(row["sequence"])
 
 
-def grounded_roles(plan, selected, identities):
+def is_bot_praise(row, identities, *, recent_bot_reply: bool = False) -> bool:
+    text = row.get("text", "")
+    if (not text or len(text) > 140 or not _PRAISE_WORD.search(text)
+            or _BOT_NEGATIVE.search(text) or _GAME_BOT_CONTEXT.search(text)):
+        return False
+    return source_hint(row, identities, recent_bot_reply=recent_bot_reply).kind == "bot"
+
+
+def grounded_roles(plan, selected, identities, *, recent_bot_reply: bool = False):
     claims = {role.id: role for role in plan.source_roles}
     result = []
     for row in selected:
-        hint = source_hint(row, identities)
+        hint = source_hint(row, identities, recent_bot_reply=recent_bot_reply)
         claim = claims.get(row["sequence"], SourceRole(row["sequence"]))
         if hint.kind != "unknown":
             role = replace(hint, subject=claim.subject, linked_to=claim.linked_to, relation=claim.relation)

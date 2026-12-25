@@ -212,6 +212,56 @@ def is_substantive_answer(question, answer):
     return bool(related and explanatory and not ACK.fullmatch(answer["text"]))
 
 
+def _normalize_evidence(text: str) -> str:
+    cleaned = text.casefold().replace("ё", "е")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"^(?:[\s\"'«»„“”`….,!?:;-]|\.{2,})+", "", cleaned)
+    cleaned = re.sub(r"(?:[\s\"'«»„“”`….,!?:;-]|\.{2,})+$", "", cleaned)
+    return cleaned
+
+
+def _evidence_matches(evidence: str, target_text: str) -> bool:
+    if not evidence:
+        return False
+    if evidence.casefold() in target_text.casefold():
+        return True
+    norm_ev = _normalize_evidence(evidence)
+    norm_target = _normalize_evidence(target_text)
+    if len(norm_ev) >= 3 and norm_ev in norm_target:
+        return True
+    ev_tokens = re.findall(r"[\w]+", norm_ev)
+    target_tokens = re.findall(r"[\w]+", norm_target)
+    if ev_tokens and len(ev_tokens) <= len(target_tokens) and (len(ev_tokens) >= 2 or len(ev_tokens[0]) >= 4):
+        width = len(ev_tokens)
+        for idx in range(len(target_tokens) - width + 1):
+            if target_tokens[idx:idx + width] == ev_tokens:
+                return True
+    return False
+
+
+def normalize_links(links, messages):
+    """Downgrade selector 'answer' links that lack a substantive question-answer pair.
+
+    Preserves strict `is_substantive_answer` gating for `question_state='answered'`
+    and `closed_opportunity`, while avoiding cycle aborts when the selector labels
+    a verified-evidence follow-up as `kind='answer'`.
+    """
+    by_id = {row["sequence"]: (index, row) for index, row in enumerate(messages)}
+    normalized = []
+    for link in links:
+        if (link.kind == "answer"
+                and link.source in by_id and link.target in by_id and link.source != link.target):
+            si, source = by_id[link.source]
+            ti, target = by_id[link.target]
+            if (si < ti and source["time"] <= target["time"]
+                    and _evidence_matches(link.evidence, target["text"])
+                    and not is_substantive_answer(source, target)):
+                normalized.append(SceneLink(link.source, link.target, "continuation", link.evidence))
+                continue
+        normalized.append(link)
+    return tuple(normalized)
+
+
 def validate_links(links, messages):
     by_id = {row["sequence"]: (index, row) for index, row in enumerate(messages)}
     for link in links:
@@ -221,7 +271,7 @@ def validate_links(links, messages):
         ti, target = by_id[link.target]
         if si >= ti or source["time"] > target["time"]:
             raise ValueError("scene_link_order")
-        if not link.evidence or link.evidence.casefold() not in target["text"].casefold():
+        if not _evidence_matches(link.evidence, target["text"]):
             raise ValueError("scene_link_evidence")
         if link.kind == "answer" and not is_substantive_answer(source, target):
             raise ValueError("scene_answer_uncertain")

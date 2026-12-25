@@ -31,10 +31,16 @@ from safety_settings import PolicyStore, policy_scope, run_with_policy, current_
 from safety import SafetyBlocked, SafetyReview, review_candidate, validate_publication, publication_guard
 from local_context import LocalBundle, LocalResultError
 from autonomous_context import capture_autonomous_context
+from conversation_roles import identity_context, is_bot_praise
 from participation import (DEFAULT_AUTONOMOUS_PROMPT, LEGACY_AUTONOMOUS_PROMPTS, Decision, PARTICIPATION,
                            ParticipationError, RequestCancelled, check_basis, parse_decision, repeats,
                            request_decision, still_relevant)
 from participation_gate import GREETING_INTERVAL_SECONDS
+
+
+DEFAULTS_GENERATION = 2
+LEGACY_CHECK_INTERVAL = (45, 90)
+PRAISE_FOLLOWUP_WINDOW_SECONDS = 90
 
 
 def state_locked(method):
@@ -56,15 +62,15 @@ class AutoSettings:
     active_seconds: int = 60
     check_min_seconds: int = 12
     check_max_seconds: int = 20
-    pause_seconds: int = 300
+    pause_seconds: int = 180
     hourly_limit: int = 8
-    min_messages: int = 3
+    min_messages: int = 2
     min_authors: int = 2
     max_chars: int = 220
     settle_seconds: int = 3
     max_wait_seconds: int = 12
-    reply_ttl_seconds: int = 30
-    request_hourly_limit: int = 40
+    reply_ttl_seconds: int = 45
+    request_hourly_limit: int = 60
     allow_unaddressed: bool = True
     selector_model: str = ""
 
@@ -127,6 +133,23 @@ def load_settings(path: Path) -> tuple[AutoSettings, str]:
     settings = validate_settings(raw.get("settings"))
     if settings.autonomous_prompt in LEGACY_AUTONOMOUS_PROMPTS:
         settings = replace(settings, autonomous_prompt=DEFAULT_AUTONOMOUS_PROMPT)
+    raw_generation = raw.get("defaults_generation", 0)
+    if type(raw_generation) is not int or raw_generation < DEFAULTS_GENERATION:
+        updates = {}
+        if ((settings.check_min_seconds, settings.check_max_seconds) == LEGACY_CHECK_INTERVAL
+                and settings.reply_ttl_seconds <= 45):
+            updates["check_min_seconds"] = AutoSettings.check_min_seconds
+            updates["check_max_seconds"] = AutoSettings.check_max_seconds
+        if settings.pause_seconds == 300:
+            updates["pause_seconds"] = AutoSettings.pause_seconds
+        if settings.request_hourly_limit == 40:
+            updates["request_hourly_limit"] = AutoSettings.request_hourly_limit
+        if settings.reply_ttl_seconds == 30:
+            updates["reply_ttl_seconds"] = AutoSettings.reply_ttl_seconds
+        if settings.min_messages == 3:
+            updates["min_messages"] = AutoSettings.min_messages
+        if updates:
+            settings = replace(settings, **updates)
     # Include the actual values so hand-edited files invalidate pending decisions too.
     return settings, str(raw.get("revision", "")) + json.dumps(asdict(settings), sort_keys=True)
 
@@ -149,7 +172,8 @@ def write_json(path: Path, data: dict):
 
 def save_settings(path: Path, settings: AutoSettings):
     settings = validate_settings(asdict(settings))
-    write_json(path, {"version": 1, "revision": uuid.uuid4().hex, "settings": asdict(settings)})
+    write_json(path, {"version": 1, "defaults_generation": DEFAULTS_GENERATION,
+                      "revision": uuid.uuid4().hex, "settings": asdict(settings)})
 
 
 class ChatBuffer:
@@ -336,6 +360,8 @@ class Pending:
     base_delay: float | None = None
     reply_sources: tuple = ()
     stream_category: str = ''
+    praise_followup: bool = False
+    praise_ids: frozenset = frozenset()
 
 
 def _reply_sources(replies, channel):
@@ -450,6 +476,7 @@ class Autonomous:
         self.connected = False
         self.last_checked = 0
         self.next_check = 0
+        self._error_cooldown_until = 0.0
         self.schema_errors = 0
         self.previous_ttl_timeout = False
         self.quota_skips = 0
@@ -608,6 +635,7 @@ class Autonomous:
             self.recent_replies.clear()
             self.recent_candidates.clear()
         self.next_check = self.clock()
+        self._error_cooldown_until = 0.0
         self.consecutive_silents = 0
         self.schema_errors = 0
         self.quota_skips = self.quota_checked = 0
@@ -649,6 +677,7 @@ class Autonomous:
         self.schema_errors = self.quota_skips = self.quota_checked = 0
         self.consecutive_silents = 0
         self.next_check = self.clock()
+        self._error_cooldown_until = 0.0
 
     @state_locked
     def disconnect(self):
@@ -709,13 +738,14 @@ class Autonomous:
 
     @state_locked
     def remember_reply(self, text, *, target="", source="autonomous", question="", basis=(), user_id="", source_rows=(),
-                       record_id=None):
+                       record_id=None, praise_followup=False):
         if not self.connected or not self.settings.enabled:
             return
         self.recent_replies.append({"record_id": record_id, "time": self.clock(), "text": clean_text(
             redact_secret(text, self.cfg.get("AI_API_KEY", "")), 450), "target": target, "source": source,
             "question": clean_text(redact_secret(question, self.cfg.get("AI_API_KEY", "")), 400), "basis": tuple(basis),
             "user_id": user_id, "status": "sent", "channel": self.cfg.get("TWITCH_CHANNEL", ""),
+            "praise_followup": bool(praise_followup),
             "basis_messages": tuple({"author": row["author"], "text": row["text"]} for row in source_rows
                                     if row["sequence"] in basis),
             "source_rows": tuple({key: row.get(key, "") for key in ("message_id", "user_id", "author")} for row in source_rows)})
@@ -759,6 +789,28 @@ class Autonomous:
         still_active = sum(1 for t in requests if now + ttl - t < 3600)
         return limit - still_active < 3
 
+    def _praise_followup_ids(self, now, rows) -> frozenset[int]:
+        """Allow at most one warm follow-up within 120s of a bot reply when viewers praise/thank the bot."""
+        if not rows or not self.recent_replies:
+            return frozenset()
+        channel = self.cfg.get("TWITCH_CHANNEL", "").casefold()
+        last = next((r for r in reversed(self.recent_replies)
+                     if r.get("channel", channel).casefold() == channel), None)
+        if last is None or last.get("praise_followup"):
+            return frozenset()
+        if now - last["time"] > PRAISE_FOLLOWUP_WINDOW_SECONDS or now < last["time"] - 1.0:
+            return frozenset()
+        ttl = self.settings.reply_ttl_seconds
+        fresh_unread = [row for row in rows
+                        if row["sequence"] > self.last_checked
+                        and now - row["time"] <= ttl
+                        and row["time"] >= last["time"] - 1.0]
+        if not fresh_unread:
+            return frozenset()
+        identities = identity_context(self.cfg, rows, self.profiles, self.memory_data)
+        return frozenset(row["sequence"] for row in fresh_unread
+                         if is_bot_praise(row, identities, recent_bot_reply=True))
+
     def _check_reason(self, now, quota, requests, *, new_context=True, scheduled=False):
         """Only the scheduler waits for a new batch, an idle worker and the next check."""
         settings = self.settings
@@ -780,19 +832,24 @@ class Autonomous:
             return "quota_exhausted"
         if len(quota) >= settings.hourly_limit:
             return "publication_quota_exhausted"
-        if quota and now - quota[-1] < settings.pause_seconds:
+        rows = self.buffer.fresh(now, settings, prune=False) if scheduled else self.buffer.messages
+        active_praise = (not new_context and self._checking()
+                         and getattr(self.preparing or self.pending or self.reviewing, "praise_followup", False))
+        praise_followup = active_praise or (new_context and bool(self._praise_followup_ids(now, rows)))
+        if quota and now - quota[-1] < settings.pause_seconds and not praise_followup:
             return "pause"
         if scheduled and now < self.next_check:
-            return "waiting_next_check"
-        rows = self.buffer.fresh(now, settings, prune=False) if scheduled else self.buffer.messages
+            if not (praise_followup and now >= self._error_cooldown_until):
+                return "waiting_next_check"
         if (not rows or now - rows[-1]["time"] > settings.active_seconds
                 or new_context and rows[-1]["sequence"] <= self.last_checked
                 or scheduled and self.batch_started is None):
             return "no_messages"
-        if len(rows) < settings.min_messages:
-            return "min_messages"
-        if len(self.buffer.unique_authors(rows)) < settings.min_authors:
-            return "min_authors"
+        if not praise_followup:
+            if len(rows) < settings.min_messages:
+                return "min_messages"
+            if len(self.buffer.unique_authors(rows)) < settings.min_authors:
+                return "min_authors"
         if scheduled and self._settling(now):
             return "settling"
         return "ready"
@@ -1229,7 +1286,8 @@ class Autonomous:
                                 self.output_fragments.check(decision.text, target_id, "public-replies", remember=True)
                                 self.remember_reply(text, target=decision.target, basis=decision.basis,
                                                     user_id=target_id, source_rows=pending.messages,
-                                                    record_id=pending.history_ref[0] if pending.history_ref else None)
+                                                    record_id=pending.history_ref[0] if pending.history_ref else None,
+                                                    praise_followup=pending.praise_followup or bool(set(decision.basis) & pending.praise_ids))
                                 self.consecutive_silents = 0
                             final_reason = ('moderation_cancelled' if pending.generation == self.moderation_generation else
                                             '' if sent else cancellation_reason(invalid_reason))
@@ -1281,21 +1339,34 @@ class Autonomous:
             with self._state_lock:
                 if pending.generation == self.generation:
                     diagnostics = pending.request_trace.diagnostics
-                    if "timeout_ttl_budget" in diagnostics:
+                    ttl_limited_timeout = (
+                        "timeout_ttl_budget" in diagnostics
+                        or (bool(pending.request_trace.metadata.get("ttl_limited"))
+                            and "timeout_upstream" in diagnostics)
+                    )
+                    if ttl_limited_timeout:
                         cooldown = self.previous_ttl_timeout
                     elif "timeout_upstream" in diagnostics or "timeout_http" in diagnostics:
                         cooldown = True
-                    self.previous_ttl_timeout = "timeout_ttl_budget" in diagnostics and not cooldown
+                    self.previous_ttl_timeout = ttl_limited_timeout and not cooldown
                     if cooldown:
                         self.next_check = self.clock() + max(120, self.settings.check_max_seconds)
+                        self._error_cooldown_until = self.next_check
                         self.schema_errors = 0
                     else:
                         self.schedule(pending.base_delay, pending.started_at)
             self.reviewing = None
-        if self._checking() or self.clock() < self.next_check:
+        now = self.clock()
+        if self._checking():
             self.emit_status()
             return
-        now = self.clock()
+        if now < self.next_check:
+            praise_fast = (self.connected and self.settings.enabled and self.batch_started is not None
+                           and now >= self._error_cooldown_until
+                           and bool(self._praise_followup_ids(now, self.buffer.fresh(now, self.settings, prune=False))))
+            if not praise_fast:
+                self.emit_status()
+                return
         if not self.settings.enabled or self.batch_started is None:
             self.emit_status()
             return
@@ -1330,15 +1401,21 @@ class Autonomous:
         self._safety_error_reported = False
         rows = tuple(dict(row) for row in self.buffer.fresh(now, self.settings))
         ttl = self.settings.reply_ttl_seconds
+        praise_ids = self._praise_followup_ids(now, rows)
+        in_pause = bool(self.quota and now - self.quota[-1] < self.settings.pause_seconds)
+        short_chat = (len(rows) < self.settings.min_messages
+                      or len(self.buffer.unique_authors(rows)) < self.settings.min_authors)
+        praise_only = bool(praise_ids) and (in_pause or short_chat)
         new_rows = [row for row in rows if row["sequence"] > self.last_checked]
-        new_ids = frozenset(row["sequence"] for row in new_rows if now - row["time"] <= ttl)
-        expired = len(new_rows) - len(new_ids)
+        new_ids = praise_ids if praise_only else frozenset(row["sequence"] for row in new_rows if now - row["time"] <= ttl)
+        expired = 0 if praise_only else len(new_rows) - len(new_ids)
         self.last_checked = rows[-1]["sequence"]
         self.batch_started = None
         self.quota_checked = 0
         if not new_rows:
             return
-        age = max(0, now - max(row["time"] for row in new_rows))
+        age_rows = [row for row in new_rows if row["sequence"] in new_ids] if praise_only else new_rows
+        age = max(0, now - max(row["time"] for row in age_rows))
         if ttl <= age or ttl - age < _selector_floor(ttl):
             await self.record_selector_skip('ttl_expired', len(new_rows), basis_age_ms=_age_ms(age))
             self.emit_status("skipped", "ttl_expired")
@@ -1381,13 +1458,15 @@ class Autonomous:
                   "before_selection": prepare_selection, "before_generation": prepare_generation}
         if stream_category:
             kwargs["stream_category"] = stream_category
+        if praise_only or (bool(praise_ids) and new_ids <= praise_ids):
+            kwargs["praise_followup"] = True
         if self.local_manager is not None:
             kwargs.update(local_manager=self.local_manager, local_snapshot=local_snapshot)
         history_ref = [None, None]
         pending = Pending(None, generation, rows, new_ids, now, cancel, window, local_snapshot,
                           history_ref, policy, [None], self.cfg.get('AI_MODEL', ''), request_trace, self.settings.mode,
                           base_delay, reply_sources=tuple(_reply_sources(recent_replies, request_channel)),
-                          stream_category=stream_category)
+                          stream_category=stream_category, praise_followup=praise_only, praise_ids=praise_ids)
         self.preparing = pending
         try:
             # Report checking before submission, never from a reservation callback.
