@@ -5,6 +5,9 @@ from runtime_events import emit_ui
 import asyncio
 import http.client
 import json
+import random
+import re
+import time
 import urllib.error
 import urllib.request
 from collections import deque
@@ -15,13 +18,27 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from twitch_auth import REDEMPTION_SCOPES, TemporaryTwitchError, get_access_token, validate
-from ai_client import http_error_detail
+from ai_client import clean_text, http_error_detail
+from bounded_work import BoundedWorkers
+from http_transport import read_json
+
+_TWITCH_WORKERS = BoundedWorkers("twitch-api", 6)
+
+
+async def twitch_call(operation, *args, **kwargs):
+    """Keep synchronous OAuth and Helix calls out of asyncio's shutdown queue."""
+    return await asyncio.wrap_future(_TWITCH_WORKERS.submit(operation, *args, **kwargs))
 
 
 API_URL = "https://api.twitch.tv/helix"
 WEBSOCKET_URL = "wss://eventsub.wss.twitch.tv/ws"
 REWARD_TITLE = "Вопрос ИИ"
 REDEMPTION_CACHE_LIMIT = 1000
+
+
+def retry_delay(failures, retry_after=0):
+    base = min(120, 5 * 2 ** min(failures, 5))
+    return max(5 if not failures else random.randint(base * 4 // 5, base), retry_after)
 
 
 class SubscriptionRevokedError(RuntimeError):
@@ -53,16 +70,41 @@ def api_json(path: str, client_id: str, token: str, payload: dict | None = None)
     )
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
-            result = json.load(response)
+            result = read_json(response, 2 * 1024 * 1024)
             if not isinstance(result, dict):
                 raise ValueError
             return result
     except urllib.error.HTTPError as exc:
         message = f"Twitch API вернул HTTP {exc.code}{http_error_detail(exc, token)}"
         error = TemporaryTwitchError if exc.code in (408, 429) or 500 <= exc.code <= 599 else RuntimeError
-        raise error(message) from None
+        failure = error(message)
+        if exc.code == 429 and exc.headers:
+            try:
+                delay = int(exc.headers.get("Retry-After") or 0)
+                reset = int(exc.headers.get("Ratelimit-Reset") or 0)
+                failure.retry_after = min(3600, max(0, delay, reset - int(time.time()) + 1))
+            except ValueError:
+                pass
+        raise failure from None
     except (ValueError, http.client.HTTPException):
         raise TemporaryTwitchError("Twitch API вернул повреждённый ответ.") from None
+
+
+def fetch_channel_info(client_id: str, token: str, broadcaster_id: str) -> dict:
+    """Fetch public Twitch channel category/game via Helix without extra scopes."""
+    broadcaster_id = str(broadcaster_id or "").strip()
+    if not re.fullmatch(r"[0-9]{1,30}", broadcaster_id):
+        raise ValueError("Некорректный broadcaster_id для запроса канала Twitch.")
+    result = api_json(f"/channels?broadcaster_id={broadcaster_id}", client_id, token)
+    rows = result.get("data")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+        return {"game_name": "", "game_id": ""}
+    item = rows[0]
+    raw_name = item.get("game_name", "")
+    raw_id = item.get("game_id", "")
+    game_name = clean_text(raw_name, 100) if isinstance(raw_name, str) else ""
+    game_id = clean_text(raw_id, 40) if isinstance(raw_id, str) else ""
+    return {"game_name": game_name, "game_id": game_id}
 
 
 def subscribe(client_id: str, token: str, broadcaster_id: str,
@@ -87,16 +129,18 @@ class RewardListener:
         self.broadcaster_id = ""
         self.seen_ids: set[str] = set()
         self.recent_ids: deque[str] = deque()
+        self._in_flight_ids: set[str] = set()
 
-    async def _token(self) -> str:
-        return await asyncio.to_thread(
+    async def _token(self, *, interactive: bool = True) -> str:
+        kwargs = {} if interactive else {"interactive": False}
+        return await twitch_call(
             get_access_token, self.client_id, self.channel_login,
-            self.token_path, REDEMPTION_SCOPES,
+            self.token_path, REDEMPTION_SCOPES, **kwargs,
         )
 
     async def prepare(self) -> None:
         token = await self._token()
-        info = await asyncio.to_thread(validate, token)
+        info = await twitch_call(validate, token)
         self.broadcaster_id = str((info or {}).get("user_id", ""))
         if not self.broadcaster_id:
             raise RuntimeError("Twitch не вернул ID аккаунта владельца канала.")
@@ -136,23 +180,43 @@ class RewardListener:
         if (not isinstance(redemption_id, str) or not isinstance(event.get("user_login", ""), str)
                 or not isinstance(event.get("user_input", ""), str)):
             raise TemporaryTwitchError("EventSub вернул неверные данные награды.")
-        if not redemption_id or not self._remember_redemption(redemption_id):
+        if not redemption_id or redemption_id in self.seen_ids or redemption_id in self._in_flight_ids:
             return
         login = event.get("user_login", "").lower()
         user_id = str(event.get("user_id", ""))
         # Preserve the full input for privacy checks before truncation.
         question = str(event.get("user_input", "")).strip()
         if not login or not question:
+            self._remember_redemption(redemption_id)
             print(f"Погашение {redemption_id}: нет логина или текста вопроса; проверьте награду в Twitch.", flush=True)
             return
-        await self.on_question(login, user_id, question, redemption_id)
+        self._in_flight_ids.add(redemption_id)
+        try:
+            await self.on_question(login, user_id, question, redemption_id)
+        finally:
+            self._in_flight_ids.discard(redemption_id)
+        self._remember_redemption(redemption_id)
+
+    async def _drain_previous(self, websocket):
+        # Twitch may still deliver notifications until the new welcome.
+        # Finish them before processing duplicates from the replacement.
+        try:
+            async for raw in websocket:
+                message = event_message(raw)
+                kind = message["metadata"]["message_type"]
+                if kind == "notification":
+                    await self.handle_notification(message["payload"])
+                elif kind == "revocation":
+                    raise SubscriptionRevokedError("Twitch отозвал подписку на награду.")
+        except ConnectionClosed:
+            return
 
     async def _listen(self, token: str) -> None:
         emit_ui("eventsub", state="connecting")
-        websocket = await connect(WEBSOCKET_URL, ping_interval=None)
+        websocket = await connect(WEBSOCKET_URL, ping_interval=None, close_timeout=1)
         try:
             session_id, keepalive = await self._welcome(websocket)
-            await asyncio.to_thread(
+            await twitch_call(
                 subscribe, self.client_id, token, self.broadcaster_id,
                 session_id,
             )
@@ -169,14 +233,20 @@ class RewardListener:
                     if not isinstance(session, dict) or not isinstance(session.get("reconnect_url"), str) or not session["reconnect_url"]:
                         raise TemporaryTwitchError("EventSub вернул неверные данные переподключения.")
                     reconnect_url = session["reconnect_url"]
-                    replacement = await connect(reconnect_url, ping_interval=None)
+                    previous = asyncio.create_task(self._drain_previous(websocket))
+                    replacement = None
                     try:
+                        replacement = await connect(reconnect_url, ping_interval=None, close_timeout=1)
                         _, keepalive = await self._welcome(replacement)
-                    except BaseException:
-                        await replacement.close()
-                        raise
-                    await websocket.close()
-                    websocket = replacement
+                        old, websocket = websocket, replacement
+                        replacement = None
+                        await old.close()
+                        await previous
+                    finally:
+                        previous.cancel()
+                        await asyncio.gather(previous, return_exceptions=True)
+                        if replacement is not None:
+                            await replacement.close()
                     emit_ui("eventsub", state="ready")
                     print("EventSub переподключён.", flush=True)
                 elif kind == "revocation":
@@ -186,12 +256,20 @@ class RewardListener:
             await websocket.close()
 
     async def run(self) -> None:
+        failures = 0
         while True:
+            started = time.monotonic()
+            retry_after = 0
             try:
                 await self._listen(await self._token())
-                print("EventSub отключился; повтор через 5 секунд.", flush=True)
+                reason = "соединение закрыто"
             # Before Python 3.11 asyncio.TimeoutError is not a subclass of TimeoutError.
             except (OSError, TimeoutError, asyncio.TimeoutError, ConnectionClosed, InvalidHandshake) as exc:
                 reason = str(exc) if isinstance(exc, TemporaryTwitchError) else type(exc).__name__
-                print(f"Соединение EventSub прервано: {reason}; повтор через 5 секунд.", flush=True)
-            await asyncio.sleep(5)
+                retry_after = getattr(exc, "retry_after", 0)
+            if time.monotonic() - started >= 300:
+                failures = 0
+            delay = retry_delay(failures, retry_after)
+            failures += 1
+            print(f"Соединение EventSub прервано: {reason}. Повтор через {delay} с.", flush=True)
+            await asyncio.sleep(delay)

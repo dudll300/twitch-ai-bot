@@ -52,12 +52,11 @@ jobs:
       - run: python -m pip install -r requirements-build.txt
       - name: Unit tests
         run: python -m unittest discover -s tests -v
-      - name: GUI smoke tests
+      - name: GUI and transport smoke tests
         shell: bash
         run: |
-          for test in gui testing controls prompt_builder local_context history privacy safety; do
-            python "tests/smoke_${test}.py" || exit 1
-          done
+          python tests/smoke_gui.py
+          python tests/smoke_runtime_transport.py
       - name: Build, test and archive native application
         run: python scripts/build_release.py
       - name: Check packaged Linux GUI with X11

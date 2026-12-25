@@ -510,7 +510,12 @@ class NoWheelComboBox(QComboBox):
     def showPopup(self):
         view = self.view()
         screen = self.screen().availableGeometry()
+        host_h = self.window().height() if self.window() is not None and self.window().height() > 0 else screen.height()
+        usable_h = min(screen.height() - 48, max(200, host_h - 120))
+        self.setMaxVisibleItems(max(5, min(10, usable_h // 38)))
         view.setMinimumWidth(min(max(self.width(), 220), max(120, screen.width() - 24)))
+        view.setMaximumHeight(min(380, usable_h))
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         popup = view.window()
         if self._popup_shape is None:
             popup.setObjectName("orbitComboContainer")

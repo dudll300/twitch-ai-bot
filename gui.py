@@ -26,7 +26,7 @@ from profiles import ProfileError, save_profiles
 from profiles_gui import ProfilesEditor
 from prompt_builder_gui import PromptBuilder
 from reply_rules import ANSWER_MAX_CHARS, upgrade_generated_prompt
-from settings import load_settings, save_settings
+from settings import load_settings, load_settings_with_errors, save_settings
 from studio_shell import StudioShell
 from studio_dashboard import Dashboard
 from studio_artwork import OrbitHeader
@@ -78,6 +78,8 @@ class MainWindow(StudioShell, QMainWindow):
         self._sidebar_expanded = True
         self._show_nav_labels = True
         self._root = data_dir()
+        self._startup_files = (".env", "prompt.txt", "profiles.json")
+        self._file_versions = [self._file_version(name) for name in self._startup_files]
         self._ui_state = load_ui_state(self._root)
         if (self._root / ".env").exists() and not (self._root / "ui-state.json").exists():
             self._ui_state["setup_done"] = True
@@ -88,10 +90,15 @@ class MainWindow(StudioShell, QMainWindow):
         self._startup_revision = self._active_revision = 0
         self._runtime = RuntimeState()
         self._active_values = {}
+        self._confirmed_context_text = ""
         self._pending_live_saves = {}
         self._seen_live_revisions = {}
         self.resize(min(self._ui_state["width"], available.width() - 24), min(self._ui_state["height"], available.height() - 48))
-        values, prompt = load_settings(self._root)
+        values, prompt, self._startup_load_errors = load_settings_with_errors(self._root)
+        self._recovery_sections = {
+            index for index, name in ((0, ".env"), (1, "prompt.txt"))
+            if any(name in error for error in self._startup_load_errors)
+        }
         if all(values.get(key, "").strip() for key in ("TWITCH_CHANNEL", "TWITCH_BOT_NAME", "TWITCH_CLIENT_ID", "AI_API_KEY", "AI_MODEL", "AI_BASE_URL")):
             self._ui_state["setup_done"] = True
         self._has_saved_key = bool(values.get("AI_API_KEY"))
@@ -253,6 +260,7 @@ class MainWindow(StudioShell, QMainWindow):
         self.pages.addWidget(self._build_connection(values))
         self.pages.addWidget(self._build_behavior(prompt))
         self.profiles_editor = ProfilesEditor(self._root / "profiles.json")
+        self.profiles_editor.retry.clicked.connect(self._profiles_reloaded)
         self.profiles_editor.test_requested.connect(self._test_profile)
         self.pages.addWidget(self.profiles_editor)
         self.autonomous_page = AutonomousPage(self._root)
@@ -264,7 +272,9 @@ class MainWindow(StudioShell, QMainWindow):
                                         lambda: self.profiles_editor.rows, safety_store=self.safety_page.store,
                                         get_answer_model=lambda: self.model.currentText(), get_diagnostic_model=self._runtime_model)
         self.pages.addWidget(self.testing_page)
-        self.local_context_page = LocalContextPage(self._root)
+        self.local_context_page = LocalContextPage(
+            self._root, get_credentials=self._test_credentials, get_default_model=self._runtime_model
+        )
         self.pages.addWidget(self.local_context_page)
         self.history_page = HistoryPage(self._root)
         self.pages.addWidget(self.history_page)
@@ -316,6 +326,7 @@ class MainWindow(StudioShell, QMainWindow):
                        self.base_url, self.api_key, self.fallback_models):
             widget.textChanged.connect(self._mark_dirty)
         self.model.currentTextChanged.connect(self._mark_dirty)
+        self.prompt.textChanged.connect(self.prompt_builder.prompt_changed)
         self.prompt.textChanged.connect(self._mark_dirty)
         self.prompt.textChanged.connect(self._update_prompt_count)
         self.profiles_editor.changed.connect(self._mark_dirty)
@@ -329,6 +340,8 @@ class MainWindow(StudioShell, QMainWindow):
         self.prompt_builder.test_requested.connect(self._test_prompt_draft)
         self.prompt_builder.connection_requested.connect(lambda: self._navigate(PAGE_CONNECTION))
         self.local_context_page.changed.connect(self._local_context_changed)
+        self.api_key.textChanged.connect(self.local_context_page.invalidate_catalog)
+        self.base_url.textChanged.connect(self.local_context_page.invalidate_catalog)
         self.safety_page.changed.connect(self._local_context_changed)
         self.api_key.textChanged.connect(self.safety_page.model_catalog.invalidate)
         self.base_url.textChanged.connect(self.safety_page.model_catalog.invalidate)
@@ -353,6 +366,9 @@ class MainWindow(StudioShell, QMainWindow):
         QApplication.instance().setProperty("animations", self._ui_state["animations"])
         apply_theme(QApplication.instance(), self._ui_state["theme"])
         self._navigate(PAGE_SETUP if not (self._root / ".env").exists() and not self._ui_state["setup_done"] else PAGE_ACTIVITY)
+        if self._startup_load_errors:
+            self.notice.setText(" ".join(self._startup_load_errors))
+            self.notice.show()
         self._refresh_icons()
         self._update_changes()
         self._update_prompt_count()
@@ -443,12 +459,12 @@ class MainWindow(StudioShell, QMainWindow):
         self.testing_page.open_diagnostic()
         self._navigate(PAGE_TESTING)
 
-    def _security_history(self, scenario):
+    def _security_history(self, scenario, record_id=''):
         kind = 'reward' if scenario == 'reward' else 'autonomous' if scenario in ('autonomous', 'preview') else ''
         self.history_page.kind.setCurrentIndex(self.history_page.kind.findData(kind))
-        self.history_page.status.setCurrentIndex(self.history_page.status.findData('preview' if scenario == 'preview' else ''))
+        self.history_page.status.setCurrentIndex(self.history_page.status.findData('preview' if scenario == 'preview' and not record_id else ''))
         self.history_page.session_filter.setCurrentIndex(0)
-        self.history_page.search.clear()
+        self.history_page.search.setText('id:' + record_id if record_id else '')
         self.history_page.refresh(reset=True)
         self._navigate(PAGE_HISTORY)
 
@@ -588,13 +604,50 @@ class MainWindow(StudioShell, QMainWindow):
         self.inspector_values["model"].setText(source.get("AI_MODEL", "").strip() or "Не выбрана")
         self.inspector_values["reward"].setText(source.get("TWITCH_REWARD_TITLE", "").strip() or "Не указана")
         auto = self.autonomous_page.saved
-        self.dashboard.update_participation(auto)
-        self.inspector_values["autonomous"].setText(
-            ("Предпросмотр" if auto.mode == "preview" else "Публикация в чат") if auto.enabled else "Выключены")
+        if self._running_gui:
+            if self._runtime.auto_known:
+                confirmed_auto = (
+                    ("Предпросмотр" if self._runtime.auto_mode == "preview" else "Публикация в чат")
+                    if self._runtime.auto_enabled else "Выключены"
+                )
+                worker_auto_ver = self._runtime.settings.get("autonomous")
+                saved_differs = (
+                    auto.enabled != self._runtime.auto_enabled
+                    or (auto.enabled and auto.mode != self._runtime.auto_mode)
+                )
+                pending_auto = saved_differs or (
+                    worker_auto_ver is not None and worker_auto_ver != revision_id(self.autonomous_page.revision)
+                )
+                if worker_auto_ver in (revision_id("invalid"), revision_id("unavailable")):
+                    auto_text = f"{confirmed_auto} · ошибка применения"
+                elif pending_auto:
+                    auto_text = f"{confirmed_auto} · ожидается применение"
+                else:
+                    auto_text = confirmed_auto
+            else:
+                auto_text = "Ожидает подтверждения"
+        else:
+            auto_text = ("Предпросмотр" if auto.mode == "preview" else "Публикация в чат") if auto.enabled else "Выключены"
+        self.dashboard.update_participation(auto, active_text=auto_text if self._running_gui else None)
+        self.inspector_values["autonomous"].setText(auto_text)
         context = self.local_context_page.saved
         active_cards = sum(entry.enabled for entry in context.cards)
-        self.inspector_values["context"].setText(
-            f"Включён · активных карточек: {active_cards}" if context.settings.enabled else "Выключен")
+        saved_ctx_text = f"Включён · активных карточек: {active_cards}" if context.settings.enabled else "Выключен"
+        if self._running_gui:
+            worker_ctx_ver = self._runtime.settings.get("context")
+            expected_ctx_ver = revision_id(context.revision)
+            if worker_ctx_ver in (revision_id("invalid"), revision_id("unavailable")):
+                ctx_text = "Ошибка применения"
+            elif worker_ctx_ver == expected_ctx_ver:
+                self._confirmed_context_text = saved_ctx_text
+                ctx_text = saved_ctx_text
+            elif self._confirmed_context_text:
+                ctx_text = f"{self._confirmed_context_text} · ожидается применение"
+            else:
+                ctx_text = "Ожидает подтверждения"
+        else:
+            ctx_text = saved_ctx_text
+        self.inspector_values["context"].setText(ctx_text)
         self.connection_pill.setText(self.status.text())
         configured = all(source.get(key, "").strip() for key in ("TWITCH_CHANNEL", "TWITCH_BOT_NAME", "TWITCH_CLIENT_ID", "AI_API_KEY", "AI_MODEL", "AI_BASE_URL"))
         self.dashboard.setup_card.setVisible(not configured)
@@ -629,6 +682,12 @@ class MainWindow(StudioShell, QMainWindow):
         self._refresh_workspace()
 
     def _validate_startup(self, *, for_start=False, only=None):
+        if for_start:
+            _values, _prompt, errors = load_settings_with_errors(self._root)
+            if errors:
+                raise ValueError(" ".join(errors) + " Перед запуском исправьте файл вручную или явно сохраните соответствующий раздел; исходный файл будет сохранён в резервной копии.")
+            if self._recovery_sections:
+                raise ValueError("Настройки восстановлены на диске. Откройте приложение заново, чтобы загрузить их перед запуском.")
         if only in (None, PAGE_VIEWERS):
             try:
                 self.profiles_editor.validated()
@@ -637,7 +696,12 @@ class MainWindow(StudioShell, QMainWindow):
                 raise
         if only in (None, PAGE_CONNECTION) or for_start:
             fields = self._fields() if only in (None, PAGE_CONNECTION) else self._saved_values
-            previous = read_config(self._root / ".env")
+            try:
+                previous = read_config(self._root / ".env")
+            except UnicodeError:
+                if for_start:
+                    raise ValueError("Файл .env не читается. Исправьте его или сохраните настройки подключения заново.")
+                previous = {}
             for name, _ in FIELDS:
                 value = fields[name]
                 if name == "AI_API_KEY" and not value.strip():
@@ -662,34 +726,69 @@ class MainWindow(StudioShell, QMainWindow):
             field_error(self.prompt, "Общий промпт должен содержать не более 20 000 символов.")
             raise ValueError("Общий промпт должен содержать не более 20 000 символов.")
 
-    def _save(self, *, for_start=False, only=None):
+    def _profiles_reloaded(self):
+        if not self.profiles_editor.load_error:
+            self._file_versions[2] = self._file_version("profiles.json")
+            self._saved_profiles = deepcopy(self.profiles_editor.rows)
+            self._update_changes()
+
+    def _file_version(self, name):
+        try:
+            info = (self._root / name).stat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "unreadable"
+        return info.st_mtime_ns, info.st_size, info.st_ino
+
+    def _save(self, *, for_start=False, only=None, pair=False):
         self.notice.hide()
         self._saving = True
         try:
             self._validate_startup(for_start=for_start, only=only)
             changed = self._changed_sections()
+            write = set()
+            for index, name in enumerate(self._startup_files):
+                if only not in (None, index) or (pair and index == 2):
+                    continue
+                version = self._file_version(name)
+                if version != self._file_versions[index]:
+                    # Explicit recovery of invalid UTF-8 keeps the original bytes.
+                    recovering = (not for_start and index in (0, 1)
+                                  and any(name in msg for msg in load_settings_with_errors(self._root)[2]))
+                    if not recovering:
+                        raise ValueError(f"Файл {name} изменён в другом окне или программе. Скопируйте черновик и откройте приложение заново.")
+                if not for_start or index in changed or version is None:
+                    write.add(index)
             fields = self._fields() if only in (None, PAGE_CONNECTION) else self._saved_values
-            prompt = upgrade_generated_prompt(self.prompt.toPlainText() if only in (None, PAGE_BEHAVIOR) else self._saved_prompt)
-            sections = tuple(name for index, name in ((0, "connection"), (1, "behavior")) if only in (None, index))
+            prompt = upgrade_generated_prompt((self.prompt.toPlainText() if only in (None, PAGE_BEHAVIOR) else self._saved_prompt).strip())
+            sections = tuple(name for index, name in ((0, "connection"), (1, "behavior")) if index in write)
             if sections:
                 save_settings(fields, prompt, self._root, allow_incomplete=not for_start,
-                              sections=sections, invalidate_auth=not self._running_gui)
-            if only in (None, PAGE_CONNECTION):
-                self._saved_values = load_settings(self._root)[0]
+                              sections=sections, invalidate_auth=not self._running_gui,
+                              recover_unreadable=not for_start)
+            if PAGE_CONNECTION in write:
+                self._file_versions[0] = self._file_version(".env")
+                self._recovery_sections.discard(0)
+                self._saved_values = load_settings_with_errors(self._root)[0]
                 self._has_saved_key = bool(self._saved_values.get("AI_API_KEY"))
                 self.api_key.clear()
                 self.api_key.setPlaceholderText("Ключ сохранён" if self._has_saved_key else "Ключ вашего AI-сервиса")
                 self._saved_fields = self._fields()
                 if 0 in changed:
                     self._startup_revision += 1
-            if only in (None, PAGE_BEHAVIOR):
-                self.prompt.setPlainText(prompt)
+            if PAGE_BEHAVIOR in write:
+                self._file_versions[1] = self._file_version("prompt.txt")
+                self._recovery_sections.discard(1)
+                if self.prompt.toPlainText() != prompt:
+                    self.prompt.setPlainText(prompt)
                 self._saved_prompt = prompt
                 if 1 in changed:
                     self._startup_revision += 1
-            if only in (None, PAGE_VIEWERS):
+            if PAGE_VIEWERS in write:
                 rows = self.profiles_editor.validated()
                 save_profiles(self._root / "profiles.json", rows)
+                self._file_versions[2] = self._file_version("profiles.json")
                 self.profiles_editor.saved(rows)
                 self._saved_profiles = deepcopy(rows)
                 if 2 in changed:
@@ -731,6 +830,7 @@ class MainWindow(StudioShell, QMainWindow):
         self._running_gui = running
         if not running:
             self._pending_restart = False
+            self._confirmed_context_text = ""
             self._pending_live_saves.clear()
             self._seen_live_revisions.clear()
         elif not was_running:
@@ -826,7 +926,13 @@ class MainWindow(StudioShell, QMainWindow):
         self.auth_hint.reset()
         self._set_status("Останавливается…", "stopping")
         self.stop_button.setEnabled(False)
-        self.process.terminate()
+        try:
+            self.process.write(b"STOP\n")
+            self.process.closeWriteChannel()
+        except RuntimeError:
+            pass
+        if sys.platform != "win32":
+            self.process.terminate()
         self._kill_timer.start(3000)
 
     def _kill_if_running(self) -> None:
@@ -993,14 +1099,21 @@ class MainWindow(StudioShell, QMainWindow):
         self._persist_preferences()
         self.auth_hint.reset()
         if self.process.state() != QProcess.NotRunning:
-            self.process.kill()
-            self.process.waitForFinished(1000)
+            try:
+                self.process.write(b"STOP\n")
+                self.process.closeWriteChannel()
+            except RuntimeError:
+                pass
+            if not self.process.waitForFinished(2500):
+                self.process.kill()
+                self.process.waitForFinished(1000)
         self.testing_page.shutdown()
         self.model_catalog.shutdown()
         self.prompt_builder.shutdown()
         self.history_page.shutdown()
         self.dashboard.shutdown()
         self.safety_page.shutdown()
+        self.local_context_page.shutdown()
         super().closeEvent(event)
 
 

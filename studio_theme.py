@@ -68,7 +68,7 @@ QLineEdit, QTextEdit, QComboBox, QSpinBox {{ background: {input}; color: {text};
 QLineEdit, QComboBox, QSpinBox {{ min-height: 22px; }}
 QLineEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus {{ border: 2px solid {accent}; padding: 10px 13px; }}
 QLineEdit:disabled, QTextEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{ color: {muted}; background: {raised}; }}
-QComboBox {{ padding-right: 10px; }}
+QComboBox {{ padding-right: 10px; combobox-popup: 0; }}
 QComboBox::drop-down {{ border: none; width: 30px; }}
 QComboBox::down-arrow {{ image: none; }}
 QComboBox QAbstractItemView {{ background: transparent; color: {text}; selection-background-color: {selected}; selection-color: {text}; border: none; padding: 5px; outline: none; }}

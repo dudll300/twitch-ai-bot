@@ -218,6 +218,8 @@ class RuntimeState:
                     self.processing = False
             elif kind == "reply" and data.get("state") == "sent":
                 self.answers += 1
+            elif kind == "reply" and data.get("state") == "revoked":
+                self.answers = max(0, self.answers - 1)
             elif kind == "ai":
                 self.ai = data.get("state", "unknown")
                 self.ai_model = data.get("model", "")

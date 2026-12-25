@@ -16,10 +16,12 @@ from ui_widgets import ReadingText, SessionRefresh, panel_badge, field
 from ui_widgets import NoWheelComboBox, ScrollListWidget, ScrollPlainTextEdit, card, label, scroll_page, MasterDetail, Disclosure
 
 STATUS_NAMES = {
+    "queued": "В очереди · ответа ещё нет",
     "generating": "Запрос начат · результата нет", "generated": "Сгенерировано · отправка не подтверждена",
     "sent": "Отправлено", "preview": "Предпросмотр", "silent": "Решение: молчать",
     "skipped": "Не отправлено", "cancelled": "Отменено", "error": "Ошибка",
     "send_error": "Ошибка отправки · доставка не подтверждена",
+    "delivery_unknown": "Нужна сверка · Twitch отклонил одно из сообщений",
     "rejected": "Отказ",
 }
 from safety import REASON_NAMES
@@ -27,7 +29,7 @@ REASONS = {**REASON_NAMES, "answer": "Ответ на вопрос", "reaction":
            "no_reason": "Нет повода для участия", "offtopic": "Вне темы канала",
            "streamer_request": REASON_NAMES["selector_streamer_request"],
            "already_answered": "На этот повод уже ответили", "insufficient_context": "Недостаточно контекста"}
-EVENT_NAMES = {**STATUS_NAMES, "generating": "Запрос начат", "generated": "Сгенерировано",
+EVENT_NAMES = {**STATUS_NAMES, "queued": "Принято в очередь", "generating": "Запрос начат", "generated": "Сгенерировано",
                "send_error": "Ошибка отправки", "context_invalidated": "Исключено из AI-контекста после модерации"}
 DIAG_STAGES = {
     "question": "Вопрос", "answer": "Ответ", "ai_review": "AI-оценка", "context_review": "Проверка безопасности и смысла",
@@ -71,8 +73,18 @@ def format_diagnostics(events):
             if timings:
                 lines.append("Тайминги: " + ", ".join(timings))
             extras = []
+            if meta.get("selector_model"):
+                extras.append("модель селектора: " + str(meta["selector_model"]))
+            if meta.get("ttl_limited"):
+                extras.append("таймаут ограничен TTL")
+            if "local_cards_enabled" in meta:
+                extras.append(f"карточек включено: {meta['local_cards_enabled']}")
+            if "local_direct" in meta:
+                extras.append(f"совпало карточек: {meta['local_direct']}")
             if "creative_used" in meta:
                 extras.append("творческая карточка: " + ("да" if meta["creative_used"] else "нет"))
+            if "plan_components" in meta and meta["plan_components"] > 1:
+                extras.append(f"несвязных групп в плане: {meta['plan_components']}")
             for key, title in (("new_messages", "новых сообщений"), ("candidates", "кандидатов"),
                                ("backoff", "серия молчаний"), ("ttl_skips", "пропусков по TTL"),
                                ("quota_skips", "пропусков по квоте")):
@@ -642,9 +654,14 @@ class HistoryPage(GlowSurface):
             if row.get("redemption_id"):
                 metadata += "\nНаграда: " + row["redemption_id"]
             if row["status"] in REFUND_STATUSES:
-                if row["status"] == "send_error":
-                    metadata += "\nДоставка в Twitch не подтверждена. Автоматический повтор не выполняется."
-                metadata += "\nПроверьте в Twitch, нужен ли возврат баллов за эту награду."
+                if row["status"] == "delivery_unknown":
+                    metadata += "\nНеизвестно, к какой реплике относится отказ Twitch. Сверьте чат до возврата баллов."
+                elif row.get("redemption_delivered"):
+                    metadata += "\nПовторная попытка по этой награде была доставлена."
+                else:
+                    if row["status"] == "send_error":
+                        metadata += "\nДоставка в Twitch не подтверждена. Автоматический повтор не выполняется."
+                    metadata += "\nПроверьте в Twitch, нужен ли возврат баллов за эту награду."
         self.meta.setText(metadata)
         self.reason.setText(REASONS.get(row["reason"], row["reason"]))
         has_question = bool(row["question"])

@@ -1,6 +1,7 @@
 """Desktop entry point."""
 
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import os
 import sys
 from pathlib import Path
 
@@ -52,10 +53,17 @@ def main() -> int:
             output = SessionOutput(stream, pipe)
             with redirect_stdout(output), redirect_stderr(output):
                 sys.argv = [sys.argv[0]] + (["--self-test"] if "--self-test" in flags else [])
+                previous_stop_env = os.environ.get("TWITCH_AI_STOP_STDIN")
+                if "--pipe" in flags:
+                    os.environ["TWITCH_AI_STOP_STDIN"] = "1"
                 try:
                     from worker import main as run_worker
                     return run_worker()
                 finally:
+                    if previous_stop_env is None:
+                        os.environ.pop("TWITCH_AI_STOP_STDIN", None)
+                    else:
+                        os.environ["TWITCH_AI_STOP_STDIN"] = previous_stop_env
                     output.finish()
     if len(sys.argv) != 1:
         return 2

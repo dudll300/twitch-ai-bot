@@ -6,13 +6,28 @@ import json
 import http.client
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import http_transport  # Also protect standalone OAuth validation and Helix calls.
 import webbrowser
 from pathlib import Path
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _lock_for(path: Path) -> threading.RLock:
+    resolved = path.resolve()
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[resolved] = lock
+        return lock
 
 
 ID_URL = "https://id.twitch.tv/oauth2"
@@ -26,7 +41,7 @@ class TemporaryTwitchError(OSError):
 
 def _oauth_json(response):
     try:
-        payload = json.load(response)
+        payload = http_transport.read_json(response, 256 * 1024)
     except (ValueError, http.client.HTTPException, OSError):
         raise TemporaryTwitchError("Twitch OAuth вернул повреждённый ответ.") from None
     if not isinstance(payload, dict):
@@ -123,9 +138,14 @@ def read_tokens(path: Path) -> dict:
 
 
 def save_tokens(path: Path, tokens: dict) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(tokens), encoding="utf-8")
-    os.replace(temporary, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(tokens), encoding="utf-8")
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     if os.name != "nt":
         path.chmod(0o600)
 
@@ -176,48 +196,55 @@ def authorize_device(client_id: str, scopes: set[str], expected_login: str) -> d
 
 
 def get_access_token(client_id: str, expected_login: str, path: Path,
-                     scopes: set[str] | None = None) -> str:
+                     scopes: set[str] | None = None, *, interactive: bool = True) -> str:
     required_scopes = SCOPES if scopes is None else scopes
-    tokens = read_tokens(path)
-    access = tokens.get("access_token", "")
-    info = validate(access) if access else None
-    if info is not None and (info.get("client_id") != client_id or info.get("login", "").lower() != expected_login.lower()):
-        tokens = {}
-        info = None
-    if info is not None and (not required_scopes.issubset(set(info.get("scopes", [])))
-                             or info.get("expires_in", 3600) < 60):
-        info = None
-    if info is None and tokens.get("refresh_token"):
-        try:
-            refresh_token = tokens["refresh_token"]
-            tokens = post_form("/token", {
-                "client_id": client_id,
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            })
-            tokens.setdefault("refresh_token", refresh_token)
-            save_tokens(path, tokens)
-            info = validate(tokens["access_token"])
-            if info is not None and not required_scopes.issubset(set(info.get("scopes", []))):
-                info = None
-        except urllib.error.HTTPError as exc:
-            exc.close()
-            if exc.code not in (400, 401):
-                raise RuntimeError(f"Twitch OAuth отклонил обновление токена (HTTP {exc.code}).") from None
+    with _lock_for(path):
+        tokens = read_tokens(path)
+        access = tokens.get("access_token", "")
+        changed = False
+        info = validate(access) if access else None
+        if info is not None and (info.get("client_id") != client_id or info.get("login", "").lower() != expected_login.lower()):
+            tokens = {}
             info = None
-    if info is None:
-        tokens = authorize_device(client_id, required_scopes, expected_login)
-        # Retain a successfully issued grant if /validate is temporarily broken.
-        # Identity and scopes still have to pass validation before any use.
-        save_tokens(path, tokens)
-        info = validate(tokens["access_token"])
+        if info is not None and (not required_scopes.issubset(set(info.get("scopes", [])))
+                                 or info.get("expires_in", 3600) < 60):
+            info = None
+        if info is None and tokens.get("refresh_token"):
+            try:
+                refresh_token = tokens["refresh_token"]
+                tokens = post_form("/token", {
+                    "client_id": client_id,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                })
+                tokens.setdefault("refresh_token", refresh_token)
+                save_tokens(path, tokens)
+                changed = True
+                info = validate(tokens["access_token"])
+                if info is not None and not required_scopes.issubset(set(info.get("scopes", []))):
+                    info = None
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code not in (400, 401):
+                    raise RuntimeError(f"Twitch OAuth отклонил обновление токена (HTTP {exc.code}).") from None
+                info = None
         if info is None:
-            raise RuntimeError("Twitch не подтвердил новый токен")
-    if info.get("client_id") != client_id or info.get("login", "").lower() != expected_login.lower():
-        emit_ui("auth", state="failed", account=expected_login, reason="wrong_account")
-        raise RuntimeError(f"Twitch авторизован не под аккаунтом {expected_login} или другим приложением")
-    if not required_scopes.issubset(set(info.get("scopes", []))):
-        raise RuntimeError("Токен Twitch не содержит разрешения: " + ", ".join(sorted(required_scopes)))
-    save_tokens(path, tokens)
-    emit_ui("auth", state="complete", account=expected_login, role="broadcaster" if required_scopes == REDEMPTION_SCOPES else "bot")
-    return tokens["access_token"]
+            if not interactive:
+                raise TemporaryTwitchError("Токен Twitch недействителен; требуется интерактивная авторизация.")
+            tokens = authorize_device(client_id, required_scopes, expected_login)
+            # Retain a successfully issued grant if /validate is temporarily broken.
+            # Identity and scopes still have to pass validation before any use.
+            save_tokens(path, tokens)
+            changed = True
+            info = validate(tokens["access_token"])
+            if info is None:
+                raise RuntimeError("Twitch не подтвердил новый токен")
+        if info.get("client_id") != client_id or info.get("login", "").lower() != expected_login.lower():
+            emit_ui("auth", state="failed", account=expected_login, reason="wrong_account")
+            raise RuntimeError(f"Twitch авторизован не под аккаунтом {expected_login} или другим приложением")
+        if not required_scopes.issubset(set(info.get("scopes", []))):
+            raise RuntimeError("Токен Twitch не содержит разрешения: " + ", ".join(sorted(required_scopes)))
+        if changed:
+            save_tokens(path, tokens)
+        emit_ui("auth", state="complete", account=expected_login, role="broadcaster" if required_scopes == REDEMPTION_SCOPES else "bot")
+        return tokens["access_token"]

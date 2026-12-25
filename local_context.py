@@ -168,8 +168,8 @@ def validate_document(raw: dict) -> LocalSnapshot:
     if type(defaults["enabled"]) is not bool:
         raise ValueError("Включение локального контекста должно быть переключателем.")
     for field in ("global_pause_seconds", "card_pause_seconds", "hourly_limit", "max_per_reply"):
-        if type(defaults[field]) is not int or defaults[field] < 0:
-            raise ValueError(f"{field}: нужно целое число не меньше нуля.")
+        if type(defaults[field]) is not int or defaults[field] < 0 or defaults[field] > 2_147_483_647:
+            raise ValueError(f"{field}: нужно целое число от 0 до 2147483647.")
     if defaults["max_per_reply"] > 1:
         raise ValueError("Первая версия поддерживает 0 или 1 творческую отсылку в ответе.")
     settings = LocalSettings(**defaults)
@@ -281,18 +281,23 @@ def save_document(path: Path, snapshot) -> LocalSnapshot:
     return validated
 
 
-def _direct_cards(snapshot, text):
+def _direct_cards(snapshot, text, *, active_game=""):
     if snapshot.error or not snapshot.settings.enabled:
         return ()
     haystack = normalize(text)
+    game_norm = normalize(active_game) if isinstance(active_game, str) and active_game.strip() else ""
     matches = {}
+    game_chosen = set()
     for index, card in enumerate(snapshot.cards):
         if not card.enabled:
             continue
-        for alias in {normalize(card.name), *(normalize(value) for value in card.aliases)}:
+        card_terms = {normalize(card.name), *(normalize(value) for value in card.aliases)}
+        if game_norm and game_norm in card_terms:
+            game_chosen.add(index)
+        for alias in card_terms:
             for match in re.finditer(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", haystack):
                 matches.setdefault((match.start(), match.end()), set()).add(index)
-    occupied, chosen = [], set()
+    occupied, chosen = [], set(game_chosen)
     for start, end in sorted(matches, key=lambda span: (-(span[1] - span[0]), span[0])):
         if any(start < used_end and used_start < end for used_start, used_end in occupied):
             continue
@@ -312,34 +317,62 @@ def _bounded(bundle):
     return bundle
 
 
-def direct_bundle(snapshot: LocalSnapshot, text: str) -> LocalBundle:
-    return _bounded(LocalBundle(snapshot, direct=_direct_cards(snapshot, text), error=snapshot.error))
+def direct_bundle(snapshot: LocalSnapshot, text: str, *, active_game="") -> LocalBundle:
+    return _bounded(LocalBundle(snapshot, direct=_direct_cards(snapshot, text, active_game=active_game),
+                                error=snapshot.error))
 
 
 def direct_only(bundle: LocalBundle) -> LocalBundle:
     return _bounded(LocalBundle(bundle.snapshot, direct=bundle.direct, error=bundle.error))
 
 
-def _build_bundle(snapshot, text, creative, available):
+# Scene matching is only a shortlist for the autonomous writer. Common chat
+# vocabulary, examples and negative guidance are not evidence of a shared topic.
+_GENERIC_TERMS = frozenset("""
+    после перед когда тогда чтобы просто снова только можно нужно лучше очень будет
+    этого такой теперь сейчас иногда всегда человек играть играет шутка шутит канал
+    использовать другой вместе каждый здесь часто может получается
+""".split())
+
+
+def _topic_terms(text):
+    # Match common Russian inflections (валюту / валюты, проиграл / проигрыши).
+    return {word[:5] if re.fullmatch(r"[а-я]+", word) else word for word in re.findall(r"[^\W\d_]{5,}", normalize(text))
+            if word not in _GENERIC_TERMS and not word.startswith(("игров", "зрител", "стрим", "сообщен"))}
+
+
+def _build_bundle(snapshot, text, creative, available, *, topical_only=False, active_game=""):
     settings = snapshot.settings
     if snapshot.error or not settings.enabled:
         return LocalBundle(snapshot, error=snapshot.error)
+    direct = _direct_cards(snapshot, text, active_game=active_game)
+    terms = _topic_terms(text) if topical_only and creative else set()
+
+    def relevant(card):
+        if not topical_only or card in direct:
+            return True
+        description = " ".join((card.name, *card.aliases, card.meaning, card.situations))
+        return not terms.isdisjoint(_topic_terms(description))
+
     candidates = tuple(card for card in snapshot.cards
                        if creative and settings.max_per_reply and settings.hourly_limit
-                       and card.enabled and card.allow_situational and available(settings, card.id))
-    return _bounded(LocalBundle(snapshot, _direct_cards(snapshot, text), candidates))
+                       and card.enabled and card.allow_situational and available(settings, card.id)
+                       and relevant(card))
+    return _bounded(LocalBundle(snapshot, direct, candidates))
 
 
-def prepare_context(manager, text, *, snapshot=None, creative=True, preview=False) -> LocalBundle:
+def prepare_context(manager, text, *, snapshot=None, creative=True, preview=False,
+                    topical_only=False, active_game="") -> LocalBundle:
     """Shared optional request boundary: dictionary failures keep ordinary AI work."""
     try:
         if preview:
             # Simulate an empty usage ledger. Do not open or reserve live quotas.
-            return _build_bundle(snapshot, text, creative, lambda settings, card_id: True)
+            return _build_bundle(snapshot, text, creative, lambda settings, card_id: True,
+                                 topical_only=topical_only, active_game=active_game)
         if snapshot is None:
             snapshot = manager.snapshot()
-        return (manager.bundle(snapshot, text, creative=creative) if manager is not None
-                else direct_bundle(snapshot, text))
+        return (manager.bundle(snapshot, text, creative=creative, topical_only=topical_only, active_game=active_game)
+                if manager is not None else direct_bundle(snapshot, text, active_game=active_game))
     except Exception:
         error = "Не удалось подготовить локальный контекст. Ответ готовится без словаря."
         if manager is not None:
@@ -436,9 +469,11 @@ class LocalContextManager:
             return False
         return True
 
-    def bundle(self, snapshot: LocalSnapshot, text: str, creative=True) -> LocalBundle:
+    def bundle(self, snapshot: LocalSnapshot, text: str, creative=True, *,
+               topical_only=False, active_game="") -> LocalBundle:
         with self._lock:
-            result = _build_bundle(snapshot, text, creative, self._available)
+            result = _build_bundle(snapshot, text, creative, self._available,
+                                   topical_only=topical_only, active_game=active_game)
             self._notify_error(result.error, snapshot.revision, "runtime")
             if result.direct and not result.error:
                 try:

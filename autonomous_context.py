@@ -24,7 +24,7 @@ class AutonomousReviewContext:
             (candidate, kind, target, *self.parts))
 
 
-def capture_autonomous_context(cfg, decision, messages, generated=None):
+def capture_autonomous_context(cfg, decision, messages, generated=None, *, local_bundle=None, stream_category=""):
     """Use the selected IDs, but take all message facts from the frozen batch.
 
     Never send request_messages, personal prompts, or unrelated neighboring chat.
@@ -64,7 +64,8 @@ def capture_autonomous_context(cfg, decision, messages, generated=None):
         row["text"] = clean(row["text"], 500)
         public.append(dict(id=row["sequence"], time=stamp(row["time"]),
             author=dict(login=row["author"], user_id=protocol_id(row.get("user_id", ""))),
-            text=row["text"], reply_parent_id=protocol_id(row.get("reply_parent_id", ""), message=True),
+            text=row["text"], message_id=protocol_id(row.get("message_id", ""), message=True),
+            reply_parent_id=protocol_id(row.get("reply_parent_id", ""), message=True),
             reply_parent_login=clean(row.get("reply_parent_login", ""), 25),
             thread_id=protocol_id(row.get("thread_id", ""), message=True)))
     identities = identity_context(cfg, selected)
@@ -94,10 +95,21 @@ def capture_autonomous_context(cfg, decision, messages, generated=None):
     mode = generated.get("participation_mode", "observer_reaction")
     if mode not in ("observer_greeting", "observer_reaction", "direct_reply"):
         raise ValueError("autonomous_review_context")
-    wire = application_json(dict(bot_login=clean(cfg.get("TWITCH_BOT_NAME", ""), 25),
+    payload = dict(bot_login=clean(cfg.get("TWITCH_BOT_NAME", ""), 25),
         owner_login=clean(cfg.get("TWITCH_CHANNEL", ""), 25),
         basis=list(decision.basis), purpose=decision.reason, participation_mode=mode,
-        messages=public, conversation_scene=scene))
+        messages=public, conversation_scene=scene)
+    if isinstance(stream_category, str) and stream_category.strip():
+        payload["stream_category"] = clean(stream_category.strip(), 100)
+    if local_bundle is not None and not getattr(local_bundle, "error", "") and getattr(local_bundle, "direct", ()):
+        glossary = [
+            {"name": clean(card.name, 80), "meaning": clean(card.meaning, 300)}
+            for card in local_bundle.direct[:8]
+            if getattr(card, "name", "") and getattr(card, "meaning", "")
+        ]
+        if glossary:
+            payload["local_glossary"] = glossary
+    wire = application_json(payload)
     if len(wire) > CONTEXT_LIMIT:
         # Never cut an attributed JSON scene in the middle or approve a fragment.
         raise ValueError("autonomous_review_context")

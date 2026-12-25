@@ -385,11 +385,15 @@ class Dashboard(QWidget):
         else:
             self.participation_quota.clear()
 
-    def update_participation(self, settings):
+    def update_participation(self, settings, *, active_text=None):
         self._auto_settings = settings
-        self.participation_title.setText("Участие включено" if settings.enabled else "Участие выключено")
+        self.participation_title.setText(
+            f"Режим бота: {active_text}" if active_text is not None else
+            ("Участие включено" if settings.enabled else "Участие выключено"))
         self.participation_hint.setText(
-            ("Только предпросмотр" if settings.mode == "preview" else "Публикация в чат")
+            ("Сохранено: " if active_text is not None else "") +
+            (("Предпросмотр" if settings.mode == "preview" else "Публикация в чат")
+             if settings.enabled else "Выключены")
             + f" · до {settings.hourly_limit} реплик в час")
         choice = "off" if not settings.enabled else settings.mode
         index = self.auto_mode_control.findData(choice)

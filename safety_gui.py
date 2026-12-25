@@ -48,7 +48,7 @@ class SafetyPage(QWidget):
     changed = Signal()
     policy_changed = Signal(object)
     test_requested = Signal()
-    history_requested = Signal(str)
+    history_requested = Signal(str, str)
 
     def __init__(self, root, get_credentials, get_answer_model):
         super().__init__()
@@ -281,8 +281,12 @@ class SafetyPage(QWidget):
         self.recent_status.setText(error or ('Последние 20 решений. Только безопасные метаданные.' if rows else 'Ещё нет решений реальной работы бота.'))
         last = next((row for row in rows if row['ai_attempted']), None)
         if last:
-            state = 'успешно' if last['status'] in ('allowed', 'blocked') else 'отменена' if last['status'] == 'cancelled' else 'ошибка'
-            self.last_review.setText('Последний результат AI-оценки: ' + state + ' · ' + last['model'])
+            state = {'allowed': 'разрешено', 'blocked': 'заблокировано', 'cancelled': 'отменена'}.get(last['status'], 'ошибка')
+            stamp = datetime.fromtimestamp(last['time']).strftime('%d.%m %H:%M:%S')
+            self.last_review.setText('Последний результат AI-оценки: ' + state + ' · ' + last['model'] + ' · ' + stamp)
+        else:
+            state = 'данные недоступны' if error else 'нет среди недавних решений' if rows else 'ещё не выполнялась'
+            self.last_review.setText('Последний результат AI-оценки: ' + state)
         if self._rows == rows[:20]:
             return
         position = self.decisions.verticalScrollBar().value()
@@ -305,7 +309,7 @@ class SafetyPage(QWidget):
     def open_history(self):
         selected = self.decisions.currentRow()
         row = self._rows[selected] if 0 <= selected < len(self._rows) else None
-        self.history_requested.emit(row['scenario'] if row else '')
+        self.history_requested.emit(row['scenario'] if row else '', (row.get('record_id') or '') if row else '')
 
     def shutdown(self):
         self._closed.set()

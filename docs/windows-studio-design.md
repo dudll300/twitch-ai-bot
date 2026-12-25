@@ -38,7 +38,7 @@ The UI is Russian. Dark and light themes share semantic tokens in `studio_theme.
 - Fallback models use a checkable dropdown that stays open while selecting. Checking appends a model to the fallback order; unchecking and rechecking moves it to the end. Space toggles the highlighted row; Enter/Esc closes the popup. Preserve saved/custom IDs and exact priority when updating or invalidating the catalog shared with the primary model. Loading remains explicit; selected fallbacks are drafts until saved. Keep the comma-separated configuration format and allow adding a custom ID.
 - Interface preferences expose theme and an animation toggle; do not expose animation durations.
 - Panels share a separate title strip, body padding and dividers. History, profiles, knowledge and the stream conversation use native row delegates, not multiline text editors as lists.
-- Card headings must have their card as parent before changing visibility; startup must show only the main window, without transient detached headings. Run `tests/smoke_startup.py` for first-run and saved-settings coverage.
+- Card headings must have their card as parent before changing visibility; startup must show only the main window, without transient detached headings. Run `tests/smoke_gui.py` for GUI startup and saved-settings coverage.
 - Navigation has a filled selected state without a light outline. Keyboard focus remains distinct from mouse selection.
 - The wheel never edits combos, numbers or tab selections, even when they have focus. Open catalogs still scroll. Outer pages, lists and text views use a 72 logical pixel step per wheel detent. A single tick settles in 200–260 ms. Repeated ticks retain continuous velocity and precision trackpad pixels remain direct. Manual scroll changes, hiding and reduced motion cancel the tail. Native scrollbars retain their hit areas with a slim painted thumb.
 - All list views, including conversation/history/safety/catalogs, use native per-pixel scroll ranges and the shared PixelScrollController. Text editors and journals use a QTextEdit-backed plain-text adapter with rich input disabled and a literal appendPlainText method; this removes block/line snapping without changing saved strings. Viewport and scrollbar wheel input share one spring, repeated wheel ticks retain velocity, trackpad pixels remain direct, and dragging/programmatic scroll/hiding cancel the tail. Text still hands off at its boundary on the next wheel event; list boundaries retain input. Appending a journal entry follows the bottom only if the reader was already there, retaining their selection and reading position otherwise.
@@ -93,18 +93,15 @@ The UI is Russian. Dark and light themes share semantic tokens in `studio_theme.
 
 ## Verification
 
-Run unittest discovery and the standalone GUI smoke checks. `tests/smoke_studio_idle.py` exercises visible sessions, idle timers, late reads and user operations during navigation. `tests/smoke_windows_studio.py` checks the first painted card pixels on all pages. The Orbit scripts cover uninterrupted native input, non-overlapping caption pixels, finite control motion, reading position, disclosure geometry, halo clipping and reduced motion in both themes and layouts. Capture settled screens after motion completion.
-
-Run `py -3.12 tests/bench_studio_gui.py` offline with `PYTHONPATH` pointing to `.test-deps`. Use a separate process for each scale and run measurements serially. The temporary fixture uses Fusion and the Qt offscreen backend. It measures the first cold navigation separately, then reports synchronous navigation and time to the first window UpdateRequest over four passes. Scroll steps include processing the paint events. The wheel tail ends when motion stops. The theme measurement reads a card pixel from the flushed backing store. These local timings include event dispatch and depend on machine load.
-Use `--screenshots` to capture every page in both themes at wide and compact sizes.
-Use QT_SCALE_FACTOR 1, 1.25 and 1.5 in separate processes for DPI checks.
-Run `tests/smoke_runtime_transport.py` directly for native offline pipe/auth/lifecycle coverage. Standalone smoke scripts use main(); unittest discovery alone does not execute them.
-Run `tests/smoke_orbit_flow.py` directly for variable-height message scrolling, literal text/paste/log-tail preservation, viewport/scrollbar/trackpad input, ambient-orbit bounds and pause/resume, and stable disclosure collapse in both themes/layouts.
-Windows packaged checks use `tests/smoke_package.py`; TWITCH_AI_TEST_EXE can select a candidate EXE.
+Run unittest discovery and the three standalone smoke checks:
+- `python -m unittest discover -s tests -q` for core backend, privacy, moderation, reward, and storage invariants.
+- `python tests/smoke_gui.py` for offline settings, profiles, autonomous controls, navigation, and close protection.
+- `python tests/smoke_runtime_transport.py` for native offline merged pipes, auth card lifecycle, stop/restart, and failed launch.
+- `python tests/smoke_package.py` (`TWITCH_AI_TEST_EXE` optional) for the packaged Windows single-file EXE.
 
 Known verification limitation (2026-10-24): Windows offscreen GUI runs can
-intermittently terminate with native 0xc0000005; observed in smoke_gui.py and
-smoke_orbit.py, with subsequent reruns passing. The cause remains unlocalized.
+intermittently terminate with native 0xc0000005; observed in smoke_gui.py,
+with subsequent reruns passing. The cause remains unlocalized.
 Do not interpret a successful rerun or a cosmetic change as a stability fix.
 
 Before a public release, conduct five-user onboarding/usability trials. Local deterministic

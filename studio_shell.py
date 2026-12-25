@@ -190,9 +190,9 @@ class StudioShell:
 
     def _changed_sections(self):
         changed = []
-        if self._fields() != self._saved_fields:
+        if self._fields() != self._saved_fields or 0 in self._recovery_sections:
             changed.append(0)
-        if self.prompt.toPlainText() != self._saved_prompt:
+        if self.prompt.toPlainText() != self._saved_prompt or 1 in self._recovery_sections:
             changed.append(1)
         if self.profiles_editor.rows != self._saved_profiles:
             changed.append(2)
@@ -306,9 +306,17 @@ class StudioShell:
         if for_start and not self._save(for_start=True):
             return False
         if not for_start:
-            for index in (0, 1, 2):
-                if index in changed and not self._save(only=index):
+            if 0 in changed and 1 in changed:
+                if not self._save(only=None, pair=True):
                     return False
+                if 2 in changed and not self._save(only=2):
+                    self.notice.setText("Подключение и промпт сохранены. Профили не сохранены; проверьте доступ к папке с данными.")
+                    self.notice.show()
+                    return False
+            else:
+                for index in (0, 1, 2):
+                    if index in changed and not self._save(only=index):
+                        return False
         for index in (3, 4, 7):
             if index in changed and not self._save_section(index):
                 self._navigate(index)

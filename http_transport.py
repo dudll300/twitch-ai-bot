@@ -4,9 +4,21 @@ The application uses stdlib urlopen throughout. Install its redirect policy once
 before workers start, preserving the shared network test hook and proxy behavior.
 """
 
+import json
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+def read_json(response, limit):
+    """Bound metadata responses even without a trustworthy Content-Length."""
+    data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("JSON response too large")
+    try:
+        return json.loads(data)
+    except RecursionError:
+        raise ValueError("JSON response nested too deeply") from None
 
 
 def _origin(url):

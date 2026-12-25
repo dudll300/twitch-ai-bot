@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -11,19 +12,35 @@ import uuid
 
 import app_version
 from ai_client import redact_secret
-from privacy import safe_history_text
+from privacy import HIDDEN_DATA, safe_history_text
 from irc import ModerationEvent
 from recent_context import (PERSONAL_REPLY_SECONDS, PERSONAL_REPLY_LIMIT, PUBLIC_CANDIDATE_LIMIT,
                             personal_reply, public_reply)
 
-STATUSES = {"generating", "generated", "sent", "preview", "silent", "skipped",
-            "cancelled", "error", "send_error", "rejected"}
-REFUND_STATUSES = ("error", "send_error", "cancelled", "skipped", "generated", "generating")
+STATUSES = {"queued", "generating", "generated", "sent", "preview", "silent", "skipped",
+            "cancelled", "error", "send_error", "delivery_unknown", "rejected"}
+REFUND_STATUSES = ("delivery_unknown", "error", "send_error", "cancelled", "skipped", "generated", "generating", "queued")
 FIELDS = ("channel", "viewer", "viewer_id", "model", "action", "reason", "question",
           "answer", "sent_text", "mode", "redemption_id")
 SUMMARY = "seq, id, created, updated, kind, status, " + ", ".join(FIELDS)
 SECRET_FIELDS = {"api_key", "ai_api_key", "access_token", "refresh_token", "authorization",
                  "client_secret", "password"}
+_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_PROTOCOL_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_NUMERIC_ID_RE = re.compile(r"[0-9]{1,30}")
+_BARE_NUMBER_RE = re.compile(r"\d[\d-]{10,18}\d")
+
+
+def _is_protocol_id(value):
+    if not isinstance(value, str) or not value:
+        return False
+    if _UUID_RE.fullmatch(value):
+        return True
+    return bool(_PROTOCOL_ID_RE.fullmatch(value) and (any(c.isalpha() for c in value) or not _BARE_NUMBER_RE.fullmatch(value)))
+
+
+def _is_numeric_id(value):
+    return isinstance(value, str) and bool(_NUMERIC_ID_RE.fullmatch(value))
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     session TEXT PRIMARY KEY, started REAL NOT NULL, version TEXT NOT NULL, commit_id TEXT NOT NULL
@@ -76,6 +93,7 @@ class MessageHistory:
         self._moderations = []
         self._moderation_epoch = 0
         self._ready = False
+        self.write_timeout = 2.0
         self._warned = False
         self.warn = warn or (lambda message: print(message, flush=True))
 
@@ -98,14 +116,14 @@ class MessageHistory:
         return any(row[1] == "redemption_id" for row in connection.execute("PRAGMA table_info(records)"))
 
     def _write(self, operation):
-        # All callers execute this in a worker. A storage failure must not
-        # change the bot's generation, delivery, reward or quota behavior.
+        # Return failure to the worker so intake can defer the redemption
+        # without publishing an answer that cannot be reconciled.
         with self._lock:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 if self._commit_id is None:
                     self._commit_id = app_version.build_id()
-                with closing(sqlite3.connect(self.path, timeout=2)) as connection:
+                with closing(sqlite3.connect(self.path, timeout=self.write_timeout)) as connection:
                     connection.row_factory = sqlite3.Row
                     connection.execute("PRAGMA synchronous=FULL")
                     if not self._ready:
@@ -115,6 +133,8 @@ class MessageHistory:
                         connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
                         if not self._has_redemption_id(connection):
                             connection.execute("ALTER TABLE records ADD COLUMN redemption_id TEXT NOT NULL DEFAULT ''")
+                        connection.execute("CREATE INDEX IF NOT EXISTS records_redemptions ON records(redemption_id,kind,status)")
+                        connection.execute("CREATE INDEX IF NOT EXISTS records_by_session ON records(session,seq)")
                         columns = {row[1] for row in connection.execute('PRAGMA table_info(safety_events)')}
                         for name, definition in (('http_attempts', "TEXT"), ('twitch_attempted', 'INTEGER'), ('context_metadata', 'TEXT')):
                             if name not in columns:
@@ -144,11 +164,34 @@ class MessageHistory:
 
     def _fields(self, values):
         redacted = self.redact(values)
-        # This column is supplied by verified IRC identity, not by parsing a
-        # viewer's JSON. Preserve it for ID-first reward history matching.
+        # Preserve verified Twitch protocol IDs so privacy card/phone regexes
+        # never corrupt UUIDv4 redemption IDs or numeric viewer IDs.
         uid = values.get('viewer_id', '')
-        if isinstance(uid, str) and re.fullmatch(r'[0-9]{1,30}', uid):
+        if _is_numeric_id(uid):
             redacted['viewer_id'] = uid
+        rid = values.get('redemption_id', '')
+        if _is_protocol_id(rid):
+            redacted['redemption_id'] = rid
+        return redacted
+
+    def _redact_context(self, context):
+        redacted = self.redact(context)
+        if not isinstance(context, dict) or not isinstance(redacted, dict):
+            return redacted
+        raw_conv = context.get("conversation")
+        red_conv = redacted.get("conversation")
+        if isinstance(raw_conv, list) and isinstance(red_conv, list) and len(raw_conv) == len(red_conv):
+            for raw_item, red_item in zip(raw_conv, red_conv):
+                if not isinstance(raw_item, dict) or not isinstance(red_item, dict):
+                    continue
+                for key in ("message_id", "reply_parent_id", "thread_id"):
+                    val = raw_item.get(key)
+                    if _is_protocol_id(val):
+                        red_item[key] = val
+                for key in ("user_id", "reply_parent_user_id"):
+                    val = raw_item.get(key)
+                    if _is_numeric_id(val):
+                        red_item[key] = val
         return redacted
 
     def safety_event(self, scenario, review, *, record_id=None):
@@ -172,14 +215,21 @@ class MessageHistory:
                         and type(value) in (int, bool) and 0 <= value <= 10}
             if scenario != 'reward':
                 metadata.update({key: min(value, 65535) for key, value in review.context_metadata
-                                 if key in {'new_messages', 'candidates', 'backoff', 'ttl_skips', 'quota_skips'}
+                                 if key in {'new_messages', 'candidates', 'backoff', 'ttl_skips', 'quota_skips',
+                                            'local_cards_enabled', 'local_direct', 'local_candidates',
+                                            'plan_conversation', 'plan_basis', 'plan_links', 'plan_components'}
                                  and type(value) is int and value >= 0})
                 metadata.update({key: min(value, 2_147_483_647) for key, value in review.context_metadata
                                  if key in {'selector_ms', 'generator_ms', 'review_ms', 'ttl_left_ms',
                                             'http_timeout_ms', 'basis_age_ms'}
                                  and type(value) is int and value >= 0})
                 metadata.update({key: value for key, value in review.context_metadata
-                                 if key == 'creative_used' and type(value) is int and value in (0, 1)})
+                                 if key in {'creative_used', 'ttl_limited'} and type(value) is int and value in (0, 1)})
+                for key, value in review.context_metadata:
+                    if (key == 'selector_model' and isinstance(value, str)
+                            and 0 < len(value.strip()) <= 200
+                            and not any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in value)):
+                        metadata['selector_model'] = self.redact(value.strip())
             connection.execute('INSERT INTO safety_events(time,scenario,record_id,status,stage,reasons,ai_attempted,model,seconds,policy_version,http_attempts,twitch_attempted,context_metadata) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 (self.clock(), scenario, record_id, review.status, stage, json.dumps(reasons),
                  int(review.ai_attempted), model, review.seconds, review.policy_version[:64],
@@ -220,7 +270,7 @@ class MessageHistory:
         if status == "silent" or values["action"] == "silent":
             context = None
         def insert(connection):
-            stored_context = json.dumps(self.redact(context), ensure_ascii=False, allow_nan=False) if context is not None else None
+            stored_context = json.dumps(self._redact_context(context), ensure_ascii=False, allow_nan=False) if context is not None else None
             connection.execute(
                 "INSERT INTO records (id, session, created, updated, kind, status, "
                 + ", ".join(FIELDS) + ", context, search) VALUES ("
@@ -244,6 +294,10 @@ class MessageHistory:
             row = connection.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
             if row is None:
                 return None
+            # A NOTICE can arrive during drain or while a success write waits for SQLite.
+            # Do not let a later optimistic update resurrect a disputed publication.
+            if row["status"] in ("delivery_unknown", "send_error") and status not in ("delivery_unknown", "send_error"):
+                return record_id
             merged = {**dict(row), **values}
             # A late AI result can be retained after cancellation, but cannot
             # turn a cancelled request back into a candidate for delivery.
@@ -253,7 +307,7 @@ class MessageHistory:
                 new_status = "silent"
             stored_context = row["context"]
             if context is not None:
-                stored_context = json.dumps(self.redact(context), ensure_ascii=False, allow_nan=False)
+                stored_context = json.dumps(self._redact_context(context), ensure_ascii=False, allow_nan=False)
             if (new_status in ("silent", "rejected", "error") or merged["action"] == "silent"
                     or (row["kind"] == "autonomous" and new_status in ("skipped", "cancelled"))
                     or values.get("reason") == "moderation_cancelled"):
@@ -284,6 +338,59 @@ class MessageHistory:
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             raise HistoryReadError("Не удалось прочитать историю. Проверьте папку с данными; исходный файл сохранён.") from exc
 
+    def defer_reward(self, channel, redemption_id, record_id="", status="error"):
+        """Only protocol identifiers and outcome, never the question or credentials."""
+        if not (_is_protocol_id(redemption_id) or re.fullmatch("[0-9a-f]{32}", record_id or "")):
+            raise OSError("Не удалось сохранить идентификатор награды.")
+        directory = self.path.parent / ".reward-recovery"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / (uuid.uuid4().hex + ".json")
+        temp = path.with_suffix(".tmp")
+        with temp.open("x", encoding="utf-8") as file:
+            json.dump([channel, redemption_id, record_id, status], file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+
+    def recover_rewards(self):
+        """Reconcile interrupted writes on worker startup, without replaying chat."""
+        directory = self.path.parent / ".reward-recovery"
+        if not directory.is_dir():
+            return
+        try:
+            pending = []
+            for path in directory.glob("*.json"):
+                try:
+                    pending.append((path.stat().st_mtime_ns, path))
+                except FileNotFoundError:
+                    continue  # Another worker has already reconciled it.
+        except OSError:
+            self.warn("История: не удалось прочитать резервные записи. Проверьте возвраты вручную.")
+            return
+        for _, path in sorted(pending):
+            try:
+                channel, rid, record, status = json.loads(path.read_text(encoding="utf-8"))
+                if not all(isinstance(s, str) for s in (channel, rid, record, status)):
+                    raise ValueError()
+                if status not in ("error", "cancelled", "send_error", "delivery_unknown", "sent"):
+                    raise ValueError()
+                if record and re.fullmatch("[0-9a-f]{32}", record):
+                    result = self.update(record, status, reason="Статус восстановлен после сбоя записи истории.")
+                elif _is_protocol_id(rid):
+                    exists = self._read(lambda c: c is not None and c.execute(
+                        "SELECT 1 FROM records WHERE kind='reward' AND redemption_id=? AND channel=?",
+                        (rid, channel)).fetchone())
+                    result = exists or self.add("reward", "error", channel=channel, redemption_id=rid,
+                                                reason="История была недоступна при приёме. Ответ не отправлен.")
+                else:
+                    raise ValueError()
+                if result:
+                    path.unlink(missing_ok=True)
+                else:
+                    break
+            except (OSError, ValueError, TypeError, HistoryReadError):
+                self.warn("История: не удалось восстановить запись. Проверьте возвраты вручную.")
+
     def recent_redemption_ids(self, limit=1000):
         """Return unique IDs oldest first, for FIFO eviction by RewardListener."""
         def select(connection):
@@ -308,16 +415,19 @@ class MessageHistory:
             clauses.append("kind=?")
             args.append(kind)
         if status == "not_sent":
-            clauses.append("status IN ('generated', 'generating', 'skipped', 'cancelled')")
+            clauses.append("status IN ('queued', 'generated', 'generating', 'skipped', 'cancelled')")
         elif status == "errors":
-            clauses.append("status IN ('error', 'send_error')")
+            clauses.append("status IN ('error', 'send_error', 'delivery_unknown')")
         elif status == "refund_check":
             clauses.append("kind='reward' AND status IN (" + ",".join("?" for _ in REFUND_STATUSES) + ")")
             args.extend(REFUND_STATUSES)
         elif status:
             clauses.append("status=?")
             args.append(status)
-        if search.strip():
+        if re.fullmatch(r"id:[0-9a-f]{32}", search.strip(), re.IGNORECASE):
+            clauses.append("id=?")
+            args.append(search.strip()[3:].lower())
+        elif search.strip():
             clauses.append("instr(search, ?) > 0")
             args.append(search.strip().casefold())
         if before is not None:
@@ -334,10 +444,21 @@ class MessageHistory:
                     "(redemption_id='' OR NOT EXISTS (SELECT 1 FROM records delivered "
                     "WHERE delivered.kind='reward' AND delivered.redemption_id=records.redemption_id "
                     "AND delivered.status='sent'))")
+                query_clauses.append(
+                    "(redemption_id='' OR NOT EXISTS (SELECT 1 FROM records newer "
+                    "WHERE newer.kind='reward' AND newer.redemption_id=records.redemption_id "
+                    "AND newer.seq > records.seq))")
             query_where = " WHERE " + " AND ".join(query_clauses) if query_clauses else ""
             columns = SUMMARY if has_redemption else SUMMARY.replace("redemption_id", "'' AS redemption_id")
+            # The dashboard asks for a single latest publication. Preserve seq
+            # pagination in the archive, including databases without event rows.
+            order = "seq DESC"
+            if session and status == "sent" and limit == 1 and before is None and connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+                order = ("COALESCE((SELECT MAX(e.seq) FROM events e WHERE e.record_id=records.id "
+                         "AND e.status='sent'),0) DESC, seq DESC")
             rows = [dict(row) for row in connection.execute(
-                "SELECT " + columns + " FROM records" + query_where + " ORDER BY seq DESC LIMIT ?",
+                "SELECT " + columns + " FROM records" + query_where + " ORDER BY " + order + " LIMIT ?",
                 (*args, limit + 1))]
             return {"rows": rows[:limit], "more": len(rows) > limit}
         return self._read(select, cancel)
@@ -385,6 +506,14 @@ class MessageHistory:
                 return None
             result = dict(row)
             result.setdefault("redemption_id", "")
+            rid = result["redemption_id"]
+            if result["kind"] == "reward" and rid and self._has_redemption_id(connection):
+                result["redemption_delivered"] = bool(connection.execute(
+                    "SELECT 1 FROM records WHERE kind='reward' AND redemption_id=? AND status='sent' LIMIT 1",
+                    (rid,),
+                ).fetchone())
+            else:
+                result["redemption_delivered"] = result["status"] == "sent"
             result["context"] = json.loads(result["context"]) if result["context"] else None
             result["events"] = [dict(event) for event in connection.execute(
                 "SELECT time, status, note FROM events WHERE record_id=? ORDER BY seq", (record_id,))]
@@ -518,7 +647,13 @@ class MessageHistory:
                 try:
                     context = json.loads(row["context"]) if row["context"] else {}
                     basis = context.get("basis", [])
-                    anchors = [item for item in context.get("conversation", [])
+                    conversation = context.get("conversation", [])
+                    if any(isinstance(item, dict) and any(item.get(key) == HIDDEN_DATA
+                           for key in ("message_id", "user_id", "thread_id", "reply_parent_id", "reply_parent_user_id"))
+                           for item in conversation):
+                        # Older privacy masks destroyed the link to IRC moderation.
+                        continue
+                    anchors = [item for item in conversation
                                if isinstance(item, dict) and item.get("sequence") in basis]
                     ids = {item.get("user_id") for item in anchors
                            if item.get("author", "").casefold() == row["viewer"].casefold() and item.get("user_id")}
@@ -532,8 +667,18 @@ class MessageHistory:
                     public = public_reply(candidate, now, channel=channel)
                     if public and (recipient is None or personal_reply(candidate, *recipient, now, channel=channel)):
                         candidate["basis_messages"] = public["basis_messages"]
+                        saved_mids = tuple(
+                            mid for item in conversation
+                            if isinstance(item, dict) and _is_protocol_id(mid := item.get("message_id", ""))
+                        )
                         candidate = self.redact(candidate)
                         candidate["user_id"] = saved_id
+                        candidate["record_id"] = row["record_id"]
+                        candidate["source_rows"] = tuple(
+                            {"author": item.get("author", ""), "user_id": item.get("user_id", "")}
+                            for item in conversation if isinstance(item, dict))
+                        if saved_mids:
+                            candidate["source_message_ids"] = saved_mids
                         result.append(candidate)
                         if recipient is not None and len(result) >= PERSONAL_REPLY_LIMIT:
                             break
