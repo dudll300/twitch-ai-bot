@@ -267,56 +267,65 @@ class StartupRecoveryAndInspectorUITests(unittest.TestCase):
         from PySide6.QtWidgets import QMessageBox
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self._windows = []
         self.patches = [
             patch.object(gui, "data_dir", return_value=self.root),
             patch.object(gui, "russian_question", return_value=QMessageBox.Discard),
         ]
         for p in self.patches:
             p.start()
-        self.window = gui.MainWindow()
+
+    def _open_window(self):
+        import gui
+        window = gui.MainWindow()
+        self._windows.append(window)
+        return window
+
+    def _close_window(self, window):
+        if window in self._windows:
+            self._windows.remove(window)
+        window._set_running(False)
+        window.close()
 
     def tearDown(self):
-        self.window._set_running(False)
-        self.window.close()
+        for window in list(reversed(self._windows)):
+            self._close_window(window)
         self.app.processEvents()
         for p in reversed(self.patches):
             p.stop()
         self.tmp.cleanup()
 
     def test_corrupt_prompt_and_env_survive_open_and_start_without_overwriting(self):
-        import gui
         for filename in (".env", "prompt.txt"):
-            self.window.close()
             p = self.root / filename
             p.write_bytes(b"\xff")
-            self.window = gui.MainWindow()
-            self.assertFalse(self.window.notice.isHidden())
-            self.assertFalse(self.window._save_all(for_start=True))
+            window = self._open_window()
+            self.assertFalse(window.notice.isHidden())
+            self.assertFalse(window._save_all(for_start=True))
             self.assertEqual(p.read_bytes(), b"\xff")
+            self._close_window(window)
             p.unlink()
 
     def test_inspector_and_dashboard_show_confirmed_worker_mode_while_pending(self):
-        self.window._runtime.auto_known = True
-        self.window._runtime.auto_enabled = True
-        self.window._runtime.auto_mode = "publish"
-        self.window._set_running(True)
-        self.window._dashboard_autonomy_mode("off")
-        self.assertIn("Публикация в чат", self.window.inspector_values["autonomous"].text())
-        self.assertIn("ожидается применение", self.window.inspector_values["autonomous"].text())
-        self.assertIn("Публикация в чат", self.window.dashboard.participation_title.text())
-        self.assertIn("ожидается применение", self.window.dashboard.participation_title.text())
+        window = self._open_window()
+        window._runtime.auto_known = True
+        window._runtime.auto_enabled = True
+        window._runtime.auto_mode = "publish"
+        window._set_running(True)
+        window._dashboard_autonomy_mode("off")
+        self.assertIn("Публикация в чат", window.inspector_values["autonomous"].text())
+        self.assertIn("ожидается применение", window.inspector_values["autonomous"].text())
+        self.assertIn("Публикация в чат", window.dashboard.participation_title.text())
+        self.assertIn("ожидается применение", window.dashboard.participation_title.text())
 
     def test_second_window_cannot_silently_overwrite_newer_prompt(self):
-        import gui
-        other = gui.MainWindow()
-        try:
-            self.window.prompt.setPlainText("first")
-            self.assertTrue(self.window._save(only=1))
-            other.prompt.setPlainText("stale window")
-            self.assertFalse(other._save(only=1))
-            self.assertEqual((self.root / "prompt.txt").read_bytes(), b"first\n")
-        finally:
-            other.close()
+        first = self._open_window()
+        other = self._open_window()
+        first.prompt.setPlainText("first")
+        self.assertTrue(first._save(only=1))
+        other.prompt.setPlainText("stale window")
+        self.assertFalse(other._save(only=1))
+        self.assertEqual((self.root / "prompt.txt").read_bytes(), b"first\n")
 
 
 if __name__ == "__main__":

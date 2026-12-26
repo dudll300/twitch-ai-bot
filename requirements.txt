@@ -1,2 +1,2 @@
-PySide6==6.8.3
+PySide6-Essentials==6.8.3
 -r requirements-bot.txt

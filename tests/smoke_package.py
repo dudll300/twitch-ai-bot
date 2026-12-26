@@ -1,21 +1,53 @@
 """Check the single-file Windows application without network access."""
 
-import os
+from concurrent.futures import ThreadPoolExecutor
 import json
-import subprocess
-import struct
-import tempfile
+import os
 from pathlib import Path
+import struct
+import subprocess
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = Path(os.environ.get("TWITCH_AI_TEST_EXE", str(ROOT / "dist" / "TwitchAIBot.exe")))
+VALID_ENV = (
+    "TWITCH_CHANNEL=streamer\nTWITCH_BOT_NAME=helper_bot\n"
+    "TWITCH_CLIENT_ID=client123\nAI_BASE_URL=https://ai.starimg.ru/v1\n"
+    "AI_API_KEY=sk-test\nAI_MODEL=deepseek-v4-pro\n"
+)
+VALID_PROFILES = json.dumps({
+    "version": 1,
+    "profiles": [
+        {"login": "viewer", "user_id": "123", "prompt": "Personal instruction", "enabled": True},
+    ],
+})
 
 
-def main() -> None:
+def _smoke_env(appdata: str) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith(("TWITCH_", "AI_"))
+    }
+    env["APPDATA"] = appdata
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    return env
+
+
+def _write_valid_fixture(temporary: str) -> tuple[Path, Path]:
+    data = Path(temporary) / "TwitchAIBot"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / ".env").write_text(VALID_ENV, encoding="utf-8")
+    (data / "profiles.json").write_text(VALID_PROFILES, encoding="utf-8")
+    return data, Path(temporary) / "worker.log"
+
+
+def _check_pe_icon() -> None:
     # PyInstaller's Windows dependencies include pefile. Verify the actual PE
     # resources, not just a nonempty window icon (which could be Python's icon).
     import pefile
+
     source = (ROOT / "assets" / "app.ico").read_bytes()
     count = struct.unpack_from("<H", source, 4)[0]
     expected = set()
@@ -31,10 +63,11 @@ def main() -> None:
                         data = language.data.struct
                         actual.add(image.get_data(data.OffsetToData, data.Size))
         assert expected <= actual, "Executable is missing the application's icon resources"
+
+
+def _check_missing_config() -> None:
     with tempfile.TemporaryDirectory() as temporary:
-        env = os.environ.copy()
-        env["APPDATA"] = temporary
-        env["QT_QPA_PLATFORM"] = "offscreen"
+        env = _smoke_env(temporary)
         log_path = Path(temporary) / "worker.log"
         missing = subprocess.run([str(EXE), "--bot", str(log_path)], env=env, timeout=30)
         assert missing.returncode == 1, missing.returncode
@@ -45,28 +78,76 @@ def main() -> None:
         if metadata.exists():
             assert "commit=" + json.loads(metadata.read_text(encoding="utf-8"))["commit"] in startup
 
-        data = Path(temporary) / "TwitchAIBot"
-        (data / ".env").write_text(
-            "TWITCH_CHANNEL=streamer\nTWITCH_BOT_NAME=helper_bot\n"
-            "TWITCH_CLIENT_ID=client123\nAI_BASE_URL=https://ai.starimg.ru/v1\n"
-            "AI_API_KEY=sk-test\nAI_MODEL=deepseek-v4-pro\n", encoding="utf-8",
-        )
-        (data / "profiles.json").write_text(json.dumps({"version": 1, "profiles": [
-            {"login": "viewer", "user_id": "123", "prompt": "Personal instruction", "enabled": True}
-        ]}), encoding="utf-8")
-        ready = subprocess.run([str(EXE), "--bot", str(log_path), "--self-test"], env=env, timeout=30)
+
+def _check_worker_ready() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        data, log_path = _write_valid_fixture(temporary)
+        ready = subprocess.run([str(EXE), "--bot", str(log_path), "--self-test"],
+                               env=_smoke_env(temporary), timeout=30)
         assert ready.returncode == 0, (ready.returncode, log_path.read_text(encoding="utf-8"))
         assert "WORKER_READY" in log_path.read_text(encoding="utf-8")
         assert (data / "memory.json").exists()
 
-        # Windowed PyInstaller has no Python stdout object. Test the inherited
-        # Windows pipe with both subprocess and the GUI's actual QProcess API.
+
+def _check_pipe_subprocess() -> None:
+    # Windowed PyInstaller has no Python stdout object; verify inherited pipe.
+    with tempfile.TemporaryDirectory() as temporary:
+        _, log_path = _write_valid_fixture(temporary)
         piped = subprocess.run([str(EXE), "--bot", str(log_path), "--pipe", "--self-test"],
-                               env=env, capture_output=True, timeout=30)
+                               env=_smoke_env(temporary), capture_output=True, timeout=30)
         assert piped.returncode == 0, piped.stderr.decode("utf-8", errors="replace")
         assert b"WORKER_READY" in piped.stdout
-        from PySide6.QtCore import QCoreApplication, QProcess, QProcessEnvironment
-        application = QCoreApplication.instance() or QCoreApplication([])
+
+
+def _check_damaged_dictionary() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        data, log_path = _write_valid_fixture(temporary)
+        dictionary = data / "local-context.json"
+        dictionary.write_text("{ damaged dictionary", encoding="utf-8")
+        degraded = subprocess.run([str(EXE), "--bot", str(log_path), "--self-test"],
+                                  env=_smoke_env(temporary), timeout=30)
+        assert degraded.returncode == 0, (degraded.returncode, log_path.read_text(encoding="utf-8"))
+        startup = log_path.read_text(encoding="utf-8")
+        assert "WORKER_READY" in startup
+        assert "Локальный контекст" in startup
+        assert dictionary.read_text(encoding="utf-8") == "{ damaged dictionary"
+
+
+def _check_invalid_profiles() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        data, log_path = _write_valid_fixture(temporary)
+        (data / "profiles.json").write_text("broken", encoding="utf-8")
+        invalid = subprocess.run([str(EXE), "--bot", str(log_path), "--self-test"],
+                                 env=_smoke_env(temporary), timeout=30)
+        assert invalid.returncode == 1
+        assert "profiles.json" in log_path.read_text(encoding="utf-8")
+
+
+def _check_invalid_profiles_pipe() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        data, log_path = _write_valid_fixture(temporary)
+        (data / "profiles.json").write_text("broken", encoding="utf-8")
+        invalid_pipe = subprocess.run([str(EXE), "--bot", str(log_path), "--pipe", "--self-test"],
+                                      env=_smoke_env(temporary), capture_output=True, timeout=30)
+        assert invalid_pipe.returncode == 1
+        assert "profiles.json" in invalid_pipe.stdout.decode("utf-8")
+
+
+def _check_gui() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        _write_valid_fixture(temporary)
+        gui = subprocess.run([str(EXE), "--self-test-gui"], env=_smoke_env(temporary), timeout=30)
+        assert gui.returncode == 0, f"GUI check failed with code {gui.returncode}"
+
+
+def _check_pipe_qprocess() -> None:
+    # Also verify the inherited Windows pipe through the GUI's actual QProcess API.
+    from PySide6.QtCore import QCoreApplication, QProcess, QProcessEnvironment
+
+    with tempfile.TemporaryDirectory() as temporary:
+        _, log_path = _write_valid_fixture(temporary)
+        env = _smoke_env(temporary)
+        _application = QCoreApplication.instance() or QCoreApplication([])
         process = QProcess()
         environment = QProcessEnvironment.systemEnvironment()
         for key, value in env.items():
@@ -78,27 +159,28 @@ def main() -> None:
         assert process.exitCode() == 0
         assert b"WORKER_READY" in bytes(process.readAllStandardOutput())
 
-        dictionary = data / "local-context.json"
-        dictionary.write_text("{ damaged dictionary", encoding="utf-8")
-        degraded = subprocess.run([str(EXE), "--bot", str(log_path), "--self-test"], env=env, timeout=30)
-        assert degraded.returncode == 0, (degraded.returncode, log_path.read_text(encoding="utf-8"))
-        assert "WORKER_READY" in log_path.read_text(encoding="utf-8")
-        assert "Локальный контекст" in log_path.read_text(encoding="utf-8")
-        assert dictionary.read_text(encoding="utf-8") == "{ damaged dictionary"
 
-        invalid_path = data / "profiles.json"
-        saved_profiles = invalid_path.read_bytes()
-        invalid_path.write_text("broken", encoding="utf-8")
-        invalid = subprocess.run([str(EXE), "--bot", str(log_path), "--self-test"], env=env, timeout=30)
-        assert invalid.returncode == 1
-        assert "profiles.json" in log_path.read_text(encoding="utf-8")
-        invalid_pipe = subprocess.run([str(EXE), "--bot", str(log_path), "--pipe", "--self-test"], env=env, capture_output=True, timeout=30)
-        assert invalid_pipe.returncode == 1
-        assert "profiles.json" in invalid_pipe.stdout.decode("utf-8")
-        invalid_path.write_bytes(saved_profiles)
-
-        gui = subprocess.run([str(EXE), "--self-test-gui"], env=env, timeout=30)
-        assert gui.returncode == 0, f"GUI check failed with code {gui.returncode}"
+def main() -> None:
+    _check_pe_icon()
+    checks = (
+        _check_missing_config,
+        _check_worker_ready,
+        _check_pipe_subprocess,
+        _check_damaged_dictionary,
+        _check_invalid_profiles,
+        _check_invalid_profiles_pipe,
+        _check_gui,
+    )
+    workers = max(1, int(os.environ.get("TWITCH_AI_SMOKE_WORKERS", "2")))
+    if workers == 1:
+        for check in checks:
+            check()
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(check) for check in checks]
+            for future in futures:
+                future.result()
+    _check_pipe_qprocess()
     print("Single-file GUI and worker started successfully.")
 
 
