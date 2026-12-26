@@ -38,7 +38,7 @@ if errorlevel 1 (
     echo Incompatible Python environment %BOT_ENV%. Install Python 3.12 and check this environment.
     goto failed
 )
-"%BOT_ENV%\Scripts\python.exe" -c "import PySide6, websockets; from importlib.metadata import version; raise SystemExit(0 if version('PySide6') == '6.8.3' and version('websockets') == '15.0.1' else 1)" >nul 2>nul
+"%BOT_ENV%\Scripts\python.exe" -c "import PySide6, websockets; from importlib.metadata import version; raise SystemExit(0 if version('PySide6-Essentials') == '6.8.3' and version('websockets') == '15.0.1' else 1)" >nul 2>nul
 if errorlevel 1 (
     "%BOT_ENV%\Scripts\python.exe" -m pip install -r requirements.txt
     if errorlevel 1 goto failed

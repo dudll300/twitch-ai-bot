@@ -17,6 +17,7 @@ import bot
 import irc
 from message_history import MessageHistory
 from participation import Decision, Plan
+from reward_worker import wait_for_rewards
 from safety import SafetyReview
 from safety_fakes import stub_reviews
 
@@ -114,20 +115,24 @@ class RewardModerationTests(unittest.IsolatedAsyncioTestCase):
             p = patch.object(obj, name, **kw)
             self.addCleanup(p.stop)
             p.start()
-        self.ai = patch.object(bot, "call_ai", return_value="answer").start()
-        self.addCleanup(patch.stopall)
+        ai_patch = patch.object(bot, "call_ai", return_value="answer")
+        self.addCleanup(ai_patch.stop)
+        self.ai = ai_patch.start()
         self.app = bot.Bot(CFG)
+        self.queue = None
+        self._worker_task = None
         orig_worker = self.app.worker
 
         async def tracked(w, q):
             self.queue = q
+            self._worker_task = asyncio.current_task()
             await orig_worker(w, q)
 
         p = patch.object(self.app, "worker", tracked)
         self.addCleanup(p.stop)
         p.start()
         self.session = asyncio.create_task(self.app.connection())
-        await self.until(lambda: self.listener is not None)
+        await self.until(lambda: self.listener is not None and self._worker_task is not None)
         await self.sync(":tmi.twitch.tv ROOMSTATE #room")
 
     async def asyncTearDown(self):
@@ -152,7 +157,7 @@ class RewardModerationTests(unittest.IsolatedAsyncioTestCase):
         self.app.last_sent = 0
         await self.listener.handle_notification({"event": dict(
             id=rid, user_login="alice", user_id="42", user_input="hello " + rid, reward={"title": "Ask"})})
-        await asyncio.wait_for(self.queue.join(), 5)
+        await wait_for_rewards(self.queue, self._worker_task)
 
     def statuses(self):
         return {r["redemption_id"]: r["status"] for r in self.app.history.page(kind="reward")["rows"]}

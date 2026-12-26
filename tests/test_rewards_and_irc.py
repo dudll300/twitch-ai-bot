@@ -23,7 +23,7 @@ import rewards
 import testing
 import twitch_auth
 import worker
-from reward_worker import run_reward_worker
+from reward_worker import wait_for_rewards
 from safety_settings import PolicyStore, policy_scope
 
 
@@ -267,15 +267,18 @@ class LiveRewardSessionTests(unittest.IsolatedAsyncioTestCase):
         mock(bot.RewardListener, "run", receive)
         self.ai = mock(bot, "call_ai", return_value="first answer")
         self.app = bot.Bot(CFG)
+        self.queue = None
+        self._worker_task = None
         original = self.app.worker
 
         async def tracked_worker(w, q):
             self.queue = q
+            self._worker_task = asyncio.current_task()
             await original(w, q)
 
         mock(self.app, "worker", tracked_worker)
         self.session = asyncio.create_task(self.app.connection())
-        await self.until(lambda: self.listener is not None)
+        await self.until(lambda: self.listener is not None and self._worker_task is not None)
         await self.sync(":tmi.twitch.tv ROOMSTATE #room")
 
     async def asyncTearDown(self):
@@ -300,7 +303,7 @@ class LiveRewardSessionTests(unittest.IsolatedAsyncioTestCase):
         self.app.last_sent = 0
         await self.listener.handle_notification({"event": dict(
             id=rid, user_login="alice", user_id="42", user_input="hello " + rid, reward={"title": "Ask"})})
-        await asyncio.wait_for(self.queue.join(), 5)
+        await wait_for_rewards(self.queue, self._worker_task)
 
     def statuses(self):
         return {r["redemption_id"]: r["status"] for r in self.app.history.page(kind="reward")["rows"]}

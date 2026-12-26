@@ -9,9 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: windows-gui-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 20
     env:
       PYTHONIOENCODING: utf-8
       PYTHONFAULTHANDLER: '1'
@@ -20,10 +25,66 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - run: python -m pip install -r requirements.txt pyinstaller==6.22.3
-      - run: python -m unittest discover -s tests -v
-      - run: python tests/smoke_gui.py
-      - run: python tests/smoke_runtime_transport.py
+          cache: pip
+          cache-dependency-path: 'requirements*.txt'
+      - run: python -m pip install -r requirements-build.txt
+      - name: Run unit, GUI and transport checks in parallel
+        shell: bash
+        run: |
+          python - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          import subprocess
+          import sys
+          import time
+
+          checks = [
+              ("unittest", [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"]),
+              ("smoke_gui", [sys.executable, "tests/smoke_gui.py"]),
+              ("smoke_runtime_transport", [sys.executable, "tests/smoke_runtime_transport.py"]),
+          ]
+
+          def run_one(item):
+              name, cmd = item
+              started = time.perf_counter()
+              try:
+                  proc = subprocess.run(
+                      cmd,
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                      timeout=300,
+                  )
+                  return name, proc.returncode, time.perf_counter() - started, proc.stdout, proc.stderr
+              except subprocess.TimeoutExpired as exc:
+                  out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                  err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                  return name, 124, time.perf_counter() - started, out, f"{err}\nTimed out after 300s\n"
+
+          wall_start = time.perf_counter()
+          failed = []
+          with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+              futures = [pool.submit(run_one, item) for item in checks]
+              for future in as_completed(futures):
+                  name, rc, elapsed, out, err = future.result()
+                  if rc == 0:
+                      print(f"::group::{name} ({elapsed:.2f}s, exit=0)", flush=True)
+                  else:
+                      print(f"::error::{name} failed ({elapsed:.2f}s, exit={rc})", flush=True)
+                      print(f"=== FAILED: {name} ({elapsed:.2f}s, exit={rc}) ===", flush=True)
+                  if out:
+                      print(out, end="" if out.endswith("\n") else "\n", flush=True)
+                  if err:
+                      print(err, end="" if err.endswith("\n") else "\n", flush=True)
+                  if rc == 0:
+                      print("::endgroup::", flush=True)
+                  else:
+                      failed.append(f"{name} (exit={rc})")
+
+          print(f"Parallel verification wall time: {time.perf_counter() - wall_start:.2f}s", flush=True)
+          if failed:
+              raise SystemExit("Failed checks: " + ", ".join(failed))
+          PY
       - run: python -c "import json, subprocess; from pathlib import Path; Path('build-info.json').write_text(json.dumps({'commit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()}),encoding='utf-8')"
       - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name TwitchAIBot --icon "assets/app.ico" --add-data "assets/app.ico;assets" --add-data "assets/checkmark.svg;assets" --add-data "assets/fonts;assets/fonts" --add-data "memory.example.json;." --add-data "build-info.json;." app.py
       - run: python tests/smoke_package.py
